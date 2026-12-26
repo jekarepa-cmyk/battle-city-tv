@@ -1,0 +1,2709 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>BATTLE CITY 1990 — FULL HD XBOX EDITION</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  html, body {
+    width: 100vw; height: 100vh;
+    overflow: hidden;
+    background: #080a0f;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'Segoe UI', 'Roboto', 'Arial Black', sans-serif;
+    touch-action: none;
+  }
+  #stageWrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at center, #141923 0%, #07090d 100%);
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    max-width: 177.777778vh;
+    max-height: 56.25vw;
+    display: block;
+    background: #0e1117;
+    box-shadow: 0 0 60px rgba(0,0,0,0.85);
+    image-rendering: crisp-edges;
+  }
+  #audioHint {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(15, 20, 30, 0.9);
+    border: 1px solid #f59e0b;
+    color: #fde68a;
+    padding: 8px 18px;
+    border-radius: 999px;
+    font-size: 14px;
+    letter-spacing: 0.5px;
+    pointer-events: none;
+    transition: opacity 0.4s;
+    z-index: 20;
+  }
+  #audioHint.hidden { opacity: 0; }
+</style>
+</head>
+<body>
+<div id="stageWrap">
+  <canvas id="game" width="1920" height="1080" tabindex="0"></canvas>
+</div>
+<div id="audioHint">Нажмите A / START на геймпаде Xbox или любую клавишу для звука и старта</div>
+
+<script>
+(() => {
+"use strict";
+
+// Polyfill CanvasRenderingContext2D.roundRect for older Android TV WebViews (Chromium < 99)
+if (typeof CanvasRenderingContext2D !== "undefined" && !CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    let rad = Array.isArray(r) ? r[0] : (r || 0);
+    rad = Math.min(rad, Math.abs(w) / 2, Math.abs(h) / 2);
+    this.beginPath();
+    this.moveTo(x + rad, y);
+    this.arcTo(x + w, y, x + w, y + h, rad);
+    this.arcTo(x + w, y + h, x, y + h, rad);
+    this.arcTo(x, y + h, x, y, rad);
+    this.arcTo(x, y, x + w, y, rad);
+    this.closePath();
+    return this;
+  };
+}
+
+
+// =========================================================================
+// 1. SAFE STORAGE (Android TV file:// safe)
+// =========================================================================
+const MemStorage = {};
+const SafeStore = {
+  get(key, fallback) {
+    try {
+      const v = window.localStorage.getItem(key);
+      return v !== null ? v : fallback;
+    } catch (e) {
+      return (key in MemStorage) ? MemStorage[key] : fallback;
+    }
+  },
+  set(key, val) {
+    MemStorage[key] = String(val);
+    try { window.localStorage.setItem(key, String(val)); } catch (e) {}
+  }
+};
+
+// =========================================================================
+// 2. CONSTANTS & FULL-HD LAYOUT (1920 x 1080)
+// =========================================================================
+const W = 1920, H = 1080;
+const TILES = 13;
+const TILE = 72;          // 72px per tile -> 13 * 72 = 936px battlefield
+const SUB = 18;           // 72 / 4 = 18px sub-brick (exact integer!)
+const HALF = 36;          // 72 / 2 = 36px half-tile snap
+const GRID_SUB = TILES * 4; // 52 x 52 sub-grid
+const FIELD_SIZE = TILES * TILE; // 936
+const FIELD_X = 432;      // Centered-left with left Xbox panel & right HUD
+const FIELD_Y = 72;       // (1080 - 936)/2 = 72
+const HIT_PAD = 4;        // Tank hitbox = [x+4, x+68], 64x64px inside 72x72 tile
+
+// Sub-cell types
+const C_EMPTY = 0, C_BRICK = 1, C_STEEL = 2, C_WATER = 3, C_FOREST = 4, C_ICE = 5, C_EAGLE = 6, C_EAGLE_DEAD = 7;
+
+// Directions: 0=UP, 1=RIGHT, 2=DOWN, 3=LEFT
+const DX = [0, 1, 0, -1];
+const DY = [-1, 0, 1, 0];
+
+// Game States
+const ST_TITLE = 0, ST_STAGE_INTRO = 1, ST_PLAYING = 2, ST_PAUSED = 3, ST_TALLY = 4, ST_GAMEOVER = 5, ST_VICTORY = 6, ST_EDITOR = 7;
+
+// Power-up types (10 types including MUSHROOM & AIRSTRIKE!)
+const PU_TYPES = [
+  "MUSHROOM",  // NEW: Mario-style super upgrade (Mega Titan mode + armor + power)
+  "AIRSTRIKE", // NEW: 3-jet squadron carpet bombing enemies!
+  "STAR",      // Weapon tier +1
+  "GUN",       // Instant Tier 3 Super Tank
+  "SHIP",      // Cross water + 1 hit shield
+  "HELMET",    // 10s Invincibility
+  "SHOVEL",    // Steel fortress around Eagle
+  "CLOCK",     // Freeze enemies
+  "GRENADE",   // Instant enemy blast
+  "TANK"       // 1UP extra life
+];
+
+const STAGES_DATA = [{"name": "CLASSIC FRONT", "map": [".............", ".#.#.#.#.#.#.", ".#.#.#.#.#.#.", ".#.#.#@#.#.#.", ".#.#.#.#.#.#.", ".#.#.....#.#.", "...#.##..#...", "#..#.##..#..#", "@.##.....##.@", ".#.#.#.#.#.#.", ".#.#.###.#.#.", ".#.#.###.#.#.", ".....#E#....."]}, {"name": "STEEL GATES", "map": [".....@.@.....", ".##..#.#..##.", ".##.@...@.##.", "....#.#.#....", "@##.#.@.#.##@", "..#..#.#..#..", ".##.@@.@@.##.", ".##..#.#..##.", "....##.##....", ".#.##...##.#.", ".#..#####..#.", ".....###.....", ".....#E#....."]}, {"name": "RIVER CROSSING", "map": ["....%...%....", ".##.%###%.##.", ".##.......##.", "~~~..###..~~~", "~~~.%#@#%.~~~", "....%###%....", ".##.~~.~~.##.", ".##..###..##.", ".%%.......%%.", ".%%.##.##.%%.", "....#...#....", ".....###.....", ".....#E#....."]}, {"name": "BRICK LABYRINTH", "map": [".............", ".#####.#####.", ".#.........#.", ".#.###@###.#.", ".#.#.....#.#.", "...#.###.#...", "##.#.#@#.#.##", "...#.###.#...", ".#.#.....#.#.", ".#.###.###.#.", ".#.........#.", ".###.###.###.", ".....#E#....."]}, {"name": "ICE FORTRESS", "map": [".............", ".@@.=====.@@.", ".#..=###=..#.", ".#..=#@#=..#.", "====.###.====", ".##.=====.##.", ".##.=@.@=.##.", "====.###.====", ".#..=====..#.", ".#.##===##.#.", ".@..#...#..@.", ".....###.....", ".....#E#....."]}, {"name": "TWIN BRIDGES", "map": ["....#...#....", ".##.#.@.#.##.", ".##.......##.", "~~~~..#..~~~~", "~~~~.@#@.~~~~", "....%###%....", ".##.%...%.##.", "~~~~..#..~~~~", "~~~~.##..~~~~", ".##..###..##.", ".##.......##.", ".....###.....", ".....#E#....."]}, {"name": "FOREST AMBUSH", "map": ["...%%...%%...", ".#%%#.#.#%%#.", ".#%%#.#.#%%#.", "..%%.###.%%..", "##%%.#@#.%%##", ".%%%.....%%%.", ".%%%##@##%%%.", "..%%.###.%%..", ".#%%.....%%#.", ".#%%#.#.#%%#.", "....#...#....", ".....###.....", ".....#E#....."]}, {"name": "CITADEL WALL", "map": [".............", ".#@@#####@@#.", ".#.........#.", ".#.@#####@.#.", ".#.#.....#.#.", ".#.#.#@#.#.#.", "...#.....#...", ".#.#.###.#.#.", ".#.#.....#.#.", ".#.@##.##@.#.", ".#.........#.", ".....###.....", ".....#E#....."]}, {"name": "CROSSROADS", "map": [".............", ".###.===.###.", ".#@#.===.#@#.", ".###.....###.", "=====.@.=====", "====.#@#.====", "=====.@.=====", ".###.....###.", ".#@#.===.#@#.", ".###.===.###.", ".....===.....", ".....###.....", ".....#E#....."]}, {"name": "IRON BASTION", "map": ["....@...@....", ".##.@###@.##.", ".@#.......#@.", ".##.#@@@#.##.", "....#...#....", "@##.#.#.#.##@", "..#..@@@..#..", ".##.#...#.##.", ".@#.##.##.#@.", ".##.......##.", "....##.##....", ".....###.....", ".....#E#....."]}, {"name": "CANAL ZONE", "map": [".............", ".##..~~~..##.", ".##.~~#~~.##.", "....~###~....", "~~~..#@#..~~~", ".%%..###..%%.", ".##.~~.~~.##.", ".##..###..##.", "~~~.......~~~", ".##.##.##.##.", "....#...#....", ".....###.....", ".....#E#....."]}, {"name": "BUNKER RING", "map": [".............", ".###.###.###.", ".#.........#.", ".#.@@@.@@@.#.", ".#.@.....@.#.", "...#.###.#...", ".#.@.#@#.@.#.", "...#.###.#...", ".#.@.....@.#.", ".#.###.###.#.", ".#.........#.", ".....###.....", ".....#E#....."]}, {"name": "FROZEN LAKE", "map": ["...==...==...", ".#.==~~~==.#.", ".#.=~===~=.#.", "...=~=#=~=...", "==.===@===.==", "~~.==###==.~~", "==.===@===.==", "...=~===~=...", ".#.==~~~==.#.", ".#.##===##.#.", "....#...#....", ".....###.....", ".....#E#....."]}, {"name": "URBAN GRID", "map": [".............", ".##.##.##.##.", ".##.##.##.##.", ".............", ".##.@#.@#.@#.", ".##.##.##.##.", ".............", ".#@.##.##.@#.", ".##.##.##.##.", ".............", ".##.##.##.##.", ".....###.....", ".....#E#....."]}, {"name": "JUNGLE RIVER", "map": ["..%%%...%%%..", ".%%%%.#.%%%%.", ".%%##.#.##%%.", "~~~..###..~~~", "~~~.%@@@%.~~~", ".%%.%###%.%%.", ".%%.......%%.", "~~~..###..~~~", ".%%.##.##.%%.", ".%%%%...%%%%.", "....#...#....", ".....###.....", ".....#E#....."]}, {"name": "FORTRESS X", "map": [".............", ".#@.......@#.", "..#@.....@#..", "...#@...#@...", "....#@.#@....", ".....@@@.....", "....#@.#@....", "...#@...#@...", "..#@..#..@#..", ".#@..###..@#.", ".....#.#.....", ".....###.....", ".....#E#....."]}, {"name": "TWIN TOWERS", "map": [".............", ".@@@.....@@@.", ".@#@.###.@#@.", ".@@@.#@#.@@@.", ".###.###.###.", ".....#.#.....", ".#@#.@@@.#@#.", ".###.....###.", ".#.#.###.#.#.", ".###.#.#.###.", ".............", ".....###.....", ".....#E#....."]}, {"name": "GAUNTLET", "map": [".............", ".#.#@#.#@#.#.", ".#.#.....#.#.", ".#.###.###.#.", ".@.........@.", ".###.#@#.#@#.", ".....#.#.....", ".#@#.#@#.##..", ".@.........@.", ".#.###.###.#.", ".#.........#.", ".....###.....", ".....#E#....."]}, {"name": "STEEL MATRIX", "map": [".............", ".@.#.@.#.@.#.", ".#.#.#.#.#.#.", ".@.#.@.#.@.#.", ".............", ".#.@.#.@.#.@.", ".#.#.#.#.#.#.", ".#.@.#.@.#.@.", ".............", ".@.#.###.#.@.", ".#.#.....#.#.", ".....###.....", ".....#E#....."]}, {"name": "FINAL OVERLORD", "map": [".............", ".@@.##.##.@@.", ".@#.#@@@#.#@.", ".#..@###@..#.", "~#.@.#@#.@.#~", "%#.#.###.#.#%", "%#..@@.@@..#%", "=#.###.###.#=", ".@.#.....#.@.", ".#.##@@@##.#.", ".#.........#.", ".....###.....", ".....#E#....."]}];
+
+// =========================================================================
+// 3. WEB AUDIO SYNTHESIZER (Retro Chiptune + Jet Flyby + Mario Chime)
+// =========================================================================
+class SoundEngine {
+  constructor() {
+    this.ctx = null;
+    this.muted = false;
+    this.unlocked = false;
+  }
+  unlock() {
+    if (this.unlocked && this.ctx && this.ctx.state === "running") return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!this.ctx) this.ctx = new AC();
+      if (this.ctx.state === "suspended") this.ctx.resume();
+      this.unlocked = true;
+      const hint = document.getElementById("audioHint");
+      if (hint) hint.classList.add("hidden");
+    } catch (e) {}
+  }
+  tone(freq, dur, type = "square", vol = 0.12, delay = 0, slideTo = null) {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime + delay;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), now + dur);
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.01);
+  }
+  noise(dur, vol = 0.16, delay = 0, lowpass = 900) {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime + delay;
+    const bufSize = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const flt = this.ctx.createBiquadFilter();
+    flt.type = "lowpass";
+    flt.frequency.setValueAtTime(lowpass, now);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(flt);
+    flt.connect(gain);
+    gain.connect(this.ctx.destination);
+    src.start(now);
+  }
+  shoot(mega = false) {
+    if (mega) {
+      this.tone(420, 0.11, "sawtooth", 0.13, 0, 95);
+      this.noise(0.07, 0.08, 0, 1400);
+    } else {
+      this.tone(540, 0.08, "square", 0.09, 0, 140);
+    }
+  }
+  hitBrick() { this.noise(0.06, 0.11, 0, 1200); this.tone(180, 0.05, "square", 0.07, 0, 90); }
+  hitSteel() { this.tone(920, 0.07, "triangle", 0.12, 0, 1300); this.tone(620, 0.06, "square", 0.07, 0.03, 400); }
+  explode(big = false) {
+    this.noise(big ? 0.45 : 0.24, big ? 0.24 : 0.17, 0, big ? 520 : 760);
+    this.tone(big ? 110 : 160, big ? 0.35 : 0.18, "sawtooth", big ? 0.15 : 0.11, 0, 32);
+  }
+  bonus() {
+    [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.08, "square", 0.11, i * 0.055));
+  }
+  oneUp() {
+    [330, 392, 659, 523, 587, 784].forEach((f, i) => this.tone(f, 0.09, "square", 0.12, i * 0.07));
+  }
+  // Mario-inspired Mushroom Power-Up ascending chime!
+  mushroomGrow() {
+    const notes = [262, 330, 392, 523, 392, 523, 659, 784, 659, 784, 1047, 1319];
+    notes.forEach((f, i) => this.tone(f, 0.065, "square", 0.12, i * 0.042));
+    this.tone(1319, 0.22, "triangle", 0.13, notes.length * 0.042);
+  }
+  // Mario-inspired Shrink / Armor Absorb descending chime!
+  mushroomShrink() {
+    const notes = [784, 659, 523, 440, 349, 262, 196];
+    notes.forEach((f, i) => this.tone(f, 0.07, "sawtooth", 0.12, i * 0.045));
+  }
+  // Airstrike jet flyby roar + siren + carpet bombs!
+  airstrikeStart() {
+    // Tactical warning siren
+    this.tone(680, 0.22, "sawtooth", 0.11, 0, 960);
+    this.tone(960, 0.22, "sawtooth", 0.11, 0.22, 680);
+    // Jet engine roar sweep
+    if (!this.muted && this.ctx) {
+      const now = this.ctx.currentTime + 0.15;
+      const dur = 2.0;
+      const buf = this.ctx.createBuffer(1, Math.floor(this.ctx.sampleRate * dur), this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const flt = this.ctx.createBiquadFilter();
+      flt.type = "bandpass";
+      flt.frequency.setValueAtTime(240, now);
+      flt.frequency.exponentialRampToValueAtTime(1600, now + 0.9);
+      flt.frequency.exponentialRampToValueAtTime(220, now + dur);
+      flt.Q.value = 1.6;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.01, now);
+      gain.gain.linearRampToValueAtTime(0.26, now + 0.85);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      src.connect(flt); flt.connect(gain); gain.connect(this.ctx.destination);
+      src.start(now);
+    }
+  }
+  bombDrop() {
+    this.tone(900, 0.22, "sine", 0.08, 0, 220);
+  }
+  stageStart() {
+    const seq = [
+      [392, 0.12, 0.00], [392, 0.12, 0.14], [392, 0.12, 0.28],
+      [311, 0.10, 0.42], [466, 0.10, 0.54], [392, 0.22, 0.66],
+      [311, 0.10, 0.92], [466, 0.10, 1.04], [392, 0.36, 1.16]
+    ];
+    seq.forEach(([f, dur, d]) => this.tone(f, dur, "square", 0.11, d));
+  }
+  gameOver() {
+    [392, 370, 349, 330, 262].forEach((f, i) => this.tone(f, 0.24, "sawtooth", 0.12, i * 0.22, f * 0.96));
+  }
+  uiMove() { this.tone(660, 0.04, "square", 0.07); }
+  uiSelect() { this.tone(880, 0.06, "square", 0.1); this.tone(1174, 0.09, "square", 0.1, 0.05); }
+}
+const SFX = new SoundEngine();
+
+// =========================================================================
+// 4. INPUT MANAGER — XBOX GAMEPAD (1P & 2P) + KEYBOARD + ANDROID TV REMOTE
+// =========================================================================
+const keys = new Set();
+const justPressedKeys = new Set();
+
+window.addEventListener("keydown", e => {
+  SFX.unlock();
+  const blockCodes = ["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space","Enter","PageUp","PageDown"];
+  if (blockCodes.includes(e.code)) e.preventDefault();
+  if (!keys.has(e.code)) justPressedKeys.add(e.code);
+  keys.add(e.code);
+}, { passive: false });
+
+window.addEventListener("keyup", e => {
+  keys.delete(e.code);
+});
+
+window.addEventListener("mousedown", () => SFX.unlock());
+
+// Xbox Gamepad polling & edge detection
+const GP = {
+  connected: [false, false],
+  names: ["", ""],
+  prevBtns: [{}, {}],
+  state: [
+    { up:false, down:false, left:false, right:false, fire:false, fireTap:false, pauseTap:false, confirmTap:false, yTap:false, lbTap:false, viewTap:false, dirTap:-1 },
+    { up:false, down:false, left:false, right:false, fire:false, fireTap:false, pauseTap:false, confirmTap:false, yTap:false, lbTap:false, viewTap:false, dirTap:-1 }
+  ],
+  rumble(slot, weak = 0.3, strong = 0.5, ms = 120) {
+    try {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const active = Array.from(pads).filter(Boolean);
+      const pad = active[slot];
+      if (pad && pad.vibrationActuator && pad.vibrationActuator.playEffect) {
+        pad.vibrationActuator.playEffect("dual-rumble", {
+          startDelay: 0, duration: ms, weakMagnitude: weak, strongMagnitude: strong
+        }).catch(() => {});
+      }
+    } catch (e) {}
+  },
+  poll() {
+    const rawPads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const active = [];
+    for (let i = 0; i < rawPads.length; i++) {
+      if (rawPads[i] && rawPads[i].connected) active.push(rawPads[i]);
+    }
+    for (let slot = 0; slot < 2; slot++) {
+      const pad = active[slot] || null;
+      const st = this.state[slot];
+      const prev = this.prevBtns[slot];
+      if (!pad) {
+        this.connected[slot] = false;
+        this.names[slot] = "";
+        st.up = st.down = st.left = st.right = st.fire = false;
+        st.fireTap = st.pauseTap = st.confirmTap = st.yTap = st.lbTap = st.viewTap = false;
+        st.dirTap = -1;
+        continue;
+      }
+      this.connected[slot] = true;
+      this.names[slot] = pad.id || ("Gamepad " + (slot + 1));
+
+      const btn = i => !!(pad.buttons[i] && (pad.buttons[i].pressed || pad.buttons[i].value > 0.45));
+      const ax = i => (pad.axes && pad.axes.length > i) ? pad.axes[i] : 0;
+
+      // Movement: D-pad buttons 12-15 + Android TV Hat axes (6/7) + Left Stick (0/1)
+      let up = btn(12) || ax(7) < -0.5;
+      let down = btn(13) || ax(7) > 0.5;
+      let left = btn(14) || ax(6) < -0.5;
+      let right = btn(15) || ax(6) > 0.5;
+
+      // Android hat switch on axis 9 (some Bluetooth Xbox firmware)
+      if (!up && !down && !left && !right && pad.axes && pad.axes.length >= 10) {
+        const hat = ax(9);
+        if (hat >= -1.05 && hat <= 1.05 && Math.abs(hat) < 1.5) {
+          if (Math.abs(hat - (-1.0)) < 0.15) up = true;
+          else if (Math.abs(hat - 0.142) < 0.15) down = true;
+          else if (Math.abs(hat - 0.714) < 0.15) left = true;
+          else if (Math.abs(hat - (-0.428)) < 0.15) right = true;
+        }
+      }
+
+      // Left analog stick with deadzone & dominant axis lock (crisp 4-way tank feel!)
+      const lx = ax(0), ly = ax(1);
+      const DZ = 0.35;
+      if (!up && !down && !left && !right) {
+        if (Math.abs(lx) > DZ || Math.abs(ly) > DZ) {
+          if (Math.abs(lx) > Math.abs(ly)) {
+            if (lx < -DZ) left = true; else right = true;
+          } else {
+            if (ly < -DZ) up = true; else down = true;
+          }
+        }
+      }
+
+      // Safe buttons (A=0, X=2, Y=3, LB=4, RB=5, RT=7 or axis5, View=8, Menu/Start=9)
+      // Note: B=1 intentionally NOT required to avoid Android TV system Back!
+      const rtAxis = (pad.axes && pad.axes.length > 5 && ax(5) > 0.35);
+      const fire = btn(0) || btn(2) || btn(5) || btn(7) || rtAxis;
+      const confirm = btn(0) || btn(9);
+      const pause = btn(9);
+      const yBtn = btn(3);
+      const lbBtn = btn(4);
+      const viewBtn = btn(8);
+
+      if (fire || confirm || pause || up || down || left || right) SFX.unlock();
+
+      st.up = up; st.down = down; st.left = left; st.right = right;
+      st.fire = fire;
+      st.fireTap = fire && !prev.fire;
+      st.confirmTap = confirm && !prev.confirm;
+      st.pauseTap = pause && !prev.pause;
+      st.yTap = yBtn && !prev.y;
+      st.lbTap = lbBtn && !prev.lb;
+      st.viewTap = viewBtn && !prev.view;
+
+      let dirTap = -1;
+      if (up && !prev.up) dirTap = 0;
+      else if (right && !prev.right) dirTap = 1;
+      else if (down && !prev.down) dirTap = 2;
+      else if (left && !prev.left) dirTap = 3;
+      st.dirTap = dirTap;
+
+      prev.up = up; prev.down = down; prev.left = left; prev.right = right;
+      prev.fire = fire; prev.confirm = confirm; prev.pause = pause;
+      prev.y = yBtn; prev.lb = lbBtn; prev.view = viewBtn;
+    }
+  }
+};
+
+window.addEventListener("gamepadconnected", () => { SFX.unlock(); GP.poll(); });
+window.addEventListener("gamepaddisconnected", () => GP.poll());
+
+function toggleFullscreen() {
+  try {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen && document.exitFullscreen();
+    }
+  } catch (e) {}
+}
+
+// =========================================================================
+// 5. GAME ENGINE STATE
+// =========================================================================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let gameState = ST_TITLE;
+let crtEnabled = true;
+let hiScore = parseInt(SafeStore.get("bc1990_hiscore", "20000"), 10) || 20000;
+let numPlayers = 1;
+let titleCursor = 0;      // 0: 1P, 1: 2P, 2: STAGE SELECT, 3: CONSTRUCTION
+let selectedStage = 1;    // 1..20
+let currentStage = 1;
+let customMapActive = false;
+let pauseCursor = 0;      // 0: RESUME, 1: RESTART, 2: MENU
+
+// Sub-grid 52 x 52
+let subGrid = [];
+function createEmptyGrid() {
+  return Array.from({ length: GRID_SUB }, () => new Uint8Array(GRID_SUB));
+}
+
+// Entities
+let players = [];
+let enemies = [];
+let bullets = [];
+let powerups = [];
+let particles = [];
+let popups = [];
+let airstrikes = [];  // Active jet squadron strikes!
+let craters = [];     // Scorch marks from airstrike bombs
+
+// Stage progress
+let enemyQueue = [];
+let enemiesRemainingToSpawn = 0;
+let spawnTimer = 0;
+let spawnPointIdx = 0;
+let freezeTimer = 0;
+let shovelTimer = 0;
+let stageIntroTimer = 0;
+let stageClearTimer = 0;
+let gameOverY = H;
+let screenShake = 0;
+let tick = 0;
+let eagleAlive = true;
+
+// Stage Tally
+let tallyTimer = 0;
+let tallyStageBonus = 0;
+
+// Editor state
+let edGrid = [];
+let edCurR = 6, edCurC = 6;
+let edBrush = 1; // 0:Empty, 1:Brick, 2:Steel, 3:Water, 4:Forest, 5:Ice
+const ED_BRUSH_NAMES = ["ПУСТО", "КИРПИЧ", "СТАЛЬ", "ВОДА", "ЛЕС", "ЛЁД"];
+const ED_CHARS = [".", "#", "@", "~", "%", "="];
+
+function initEditorMap() {
+  const saved = SafeStore.get("bc1990_custom_map", "");
+  if (saved && saved.length === 169) {
+    edGrid = [];
+    for (let r = 0; r < 13; r++) edGrid.push(saved.slice(r*13, r*13+13).split(""));
+  } else {
+    edGrid = STAGES_DATA[0].map.map(r => r.split(""));
+  }
+  protectEditorSpawns();
+}
+function protectEditorSpawns() {
+  edGrid[0][0] = "."; edGrid[0][6] = "."; edGrid[0][12] = ".";
+  edGrid[12][4] = "."; edGrid[12][8] = "."; edGrid[12][6] = "E";
+}
+function saveEditorMap() {
+  protectEditorSpawns();
+  SafeStore.set("bc1990_custom_map", edGrid.map(r => r.join("")).join(""));
+}
+initEditorMap();
+
+// =========================================================================
+// 6. MAP LOADING & FORTRESS MANAGEMENT
+// =========================================================================
+function setTileInSubGrid(r, c, cellType) {
+  for (let dr = 0; dr < 4; dr++) {
+    for (let dc = 0; dc < 4; dc++) {
+      subGrid[r * 4 + dr][c * 4 + dc] = cellType;
+    }
+  }
+}
+
+function setEagleFortress(cellType) {
+  // Protective wall around Eagle (tile 12,6):
+  // Top strip: sub-rows 46..47, sub-cols 22..29
+  // Left strip: sub-rows 48..51, sub-cols 22..23
+  // Right strip: sub-rows 48..51, sub-cols 28..29
+  for (let sr = 46; sr <= 47; sr++) {
+    for (let sc = 22; sc <= 29; sc++) subGrid[sr][sc] = cellType;
+  }
+  for (let sr = 48; sr <= 51; sr++) {
+    subGrid[sr][22] = cellType; subGrid[sr][23] = cellType;
+    subGrid[sr][28] = cellType; subGrid[sr][29] = cellType;
+  }
+}
+
+function loadMapRows(rows) {
+  subGrid = createEmptyGrid();
+  for (let r = 0; r < 13; r++) {
+    for (let c = 0; c < 13; c++) {
+      const ch = rows[r][c];
+      if (ch === "#") setTileInSubGrid(r, c, C_BRICK);
+      else if (ch === "@") setTileInSubGrid(r, c, C_STEEL);
+      else if (ch === "~") setTileInSubGrid(r, c, C_WATER);
+      else if (ch === "%") setTileInSubGrid(r, c, C_FOREST);
+      else if (ch === "=") setTileInSubGrid(r, c, C_ICE);
+      else if (ch === "E") setTileInSubGrid(r, c, C_EAGLE);
+    }
+  }
+  // Ensure spawns clear and crisp eagle fortress
+  setTileInSubGrid(0, 0, C_EMPTY);
+  setTileInSubGrid(0, 6, C_EMPTY);
+  setTileInSubGrid(0, 12, C_EMPTY);
+  setTileInSubGrid(12, 4, C_EMPTY);
+  setTileInSubGrid(12, 8, C_EMPTY);
+  setTileInSubGrid(12, 6, C_EAGLE);
+  setEagleFortress(C_BRICK);
+  eagleAlive = true;
+}
+
+function buildEnemyQueue(stageNum) {
+  // 20 enemies per stage with escalating difficulty across all 20 stages!
+  // Types: 0=Basic(100), 1=Fast(200), 2=Power(300), 3=Heavy Armor 4HP(400)
+  const q = [];
+  const s = Math.min(20, stageNum);
+  const heavy = Math.min(8, Math.floor((s + 1) / 3));
+  const power = Math.min(6, Math.floor(s / 3) + 1);
+  const fast = Math.min(6, Math.floor((s + 2) / 3) + 2);
+  const basic = Math.max(2, 20 - heavy - power - fast);
+  for (let i = 0; i < basic; i++) q.push(0);
+  for (let i = 0; i < fast; i++) q.push(1);
+  for (let i = 0; i < power; i++) q.push(2);
+  for (let i = 0; i < heavy; i++) q.push(3);
+  // Deterministic interleaved mix so waves feel balanced
+  const mixed = [];
+  while (q.length) {
+    mixed.push(q.shift());
+    if (q.length) mixed.push(q.pop());
+  }
+  return mixed.slice(0, 20);
+}
+
+// =========================================================================
+// 7. PLAYER & ENEMY FACTORIES
+// =========================================================================
+function createPlayer(id) {
+  return {
+    id, // 0 or 1
+    x: (id === 0 ? 4 : 8) * TILE,
+    y: 12 * TILE,
+    dir: 0,
+    alive: true,
+    lives: 3,
+    score: 0,
+    tier: 0,         // 0..3
+    mega: false,     // NEW: Mushroom Mega Titan Mode!
+    megaArmor: 0,    // Extra hits absorbed like Super Mario!
+    megaGrowAnim: 0, // Visual grow flash timer
+    ship: false,     // Boat/Ship water crossing + 1 hit shield
+    shieldTimer: 180,
+    respawnTimer: 0,
+    fireCooldown: 0,
+    iceSlide: 0,
+    iceDir: 0,
+    treadPhase: 0,
+    kills: [0, 0, 0, 0],
+    recoil: 0
+  };
+}
+
+function respawnPlayer(p) {
+  p.x = (p.id === 0 ? 4 : 8) * TILE;
+  p.y = 12 * TILE;
+  p.dir = 0;
+  p.alive = true;
+  p.shieldTimer = 180;
+  p.iceSlide = 0;
+  p.fireCooldown = 0;
+}
+
+function startNewGame(playersCount, startStage, useCustom = false) {
+  numPlayers = playersCount;
+  currentStage = startStage;
+  customMapActive = useCustom;
+  players = [createPlayer(0)];
+  if (playersCount === 2) players.push(createPlayer(1));
+  startStageFlow();
+}
+
+function startStageFlow() {
+  const stageIdx = ((currentStage - 1) % STAGES_DATA.length);
+  if (customMapActive) {
+    loadMapRows(edGrid.map(r => r.join("")));
+  } else {
+    loadMapRows(STAGES_DATA[stageIdx].map);
+  }
+  enemies = [];
+  bullets = [];
+  powerups = [];
+  particles = [];
+  popups = [];
+  airstrikes = [];
+  craters = [];
+  freezeTimer = 0;
+  shovelTimer = 0;
+  stageClearTimer = 0;
+  enemyQueue = buildEnemyQueue(currentStage);
+  enemiesRemainingToSpawn = enemyQueue.length;
+  spawnTimer = 35;
+  spawnPointIdx = 0;
+
+  players.forEach(p => {
+    p.kills = [0, 0, 0, 0];
+    if (p.lives > 0) {
+      respawnPlayer(p);
+    } else {
+      p.alive = false;
+    }
+  });
+
+  stageIntroTimer = 115;
+  gameState = ST_STAGE_INTRO;
+  SFX.stageStart();
+}
+
+// =========================================================================
+// 8. COLLISION, CORNER-ASSIST & SYMMETRIC CORRIDOR BRICK DESTRUCTION
+// =========================================================================
+function isSubCellBlockingTank(sr, sc, hasShip) {
+  if (sr < 0 || sr >= GRID_SUB || sc < 0 || sc >= GRID_SUB) return true;
+  const v = subGrid[sr][sc];
+  if (v === C_BRICK || v === C_STEEL || v === C_EAGLE || v === C_EAGLE_DEAD) return true;
+  if (v === C_WATER && !hasShip) return true;
+  return false;
+}
+
+function rectCollidesMap(x, y, hasShip) {
+  const left = x + HIT_PAD;
+  const right = x + TILE - HIT_PAD;
+  const top = y + HIT_PAD;
+  const bottom = y + TILE - HIT_PAD;
+  if (left < 0 || top < 0 || right > FIELD_SIZE || bottom > FIELD_SIZE) return true;
+
+  const sc0 = Math.floor(left / SUB);
+  const sc1 = Math.floor((right - 0.01) / SUB);
+  const sr0 = Math.floor(top / SUB);
+  const sr1 = Math.floor((bottom - 0.01) / SUB);
+
+  for (let sr = sr0; sr <= sr1; sr++) {
+    for (let sc = sc0; sc <= sc1; sc++) {
+      if (isSubCellBlockingTank(sr, sc, hasShip)) return true;
+    }
+  }
+  return false;
+}
+
+function isOnIce(x, y) {
+  const cx = Math.floor((x + TILE / 2) / SUB);
+  const cy = Math.floor((y + TILE / 2) / SUB);
+  if (cy >= 0 && cy < GRID_SUB && cx >= 0 && cx < GRID_SUB) {
+    return subGrid[cy][cx] === C_ICE;
+  }
+  return false;
+}
+
+function tanksOverlap(ax, ay, bx, by) {
+  const pad = HIT_PAD + 3;
+  return ax + pad < bx + TILE - pad &&
+         ax + TILE - pad > bx + pad &&
+         ay + pad < by + TILE - pad &&
+         ay + TILE - pad > by + pad;
+}
+
+function collidesOtherTanks(entity, nx, ny) {
+  for (const p of players) {
+    if (!p.alive || p === entity) continue;
+    if (tanksOverlap(nx, ny, p.x, p.y)) return true;
+  }
+  for (const e of enemies) {
+    if (!e.alive || e === entity) continue;
+    if (tanksOverlap(nx, ny, e.x, e.y)) return true;
+  }
+  return false;
+}
+
+function tryMoveTank(tank, dir, speed) {
+  const prevDir = tank.dir;
+  tank.dir = dir;
+
+  // Gentle grid-axis snap when turning 90 degrees (authentic smooth Battle City turning!)
+  if ((prevDir % 2) !== (dir % 2)) {
+    if (dir === 0 || dir === 2) {
+      const snappedX = Math.round(tank.x / SUB) * SUB;
+      if (Math.abs(snappedX - tank.x) <= 14 && !rectCollidesMap(snappedX, tank.y, tank.ship)) {
+        tank.x = snappedX;
+      }
+    } else {
+      const snappedY = Math.round(tank.y / SUB) * SUB;
+      if (Math.abs(snappedY - tank.y) <= 14 && !rectCollidesMap(tank.x, snappedY, tank.ship)) {
+        tank.y = snappedY;
+      }
+    }
+  }
+
+  const nx = tank.x + DX[dir] * speed;
+  const ny = tank.y + DY[dir] * speed;
+
+  if (!rectCollidesMap(nx, ny, tank.ship) && !collidesOtherTanks(tank, nx, ny)) {
+    tank.x = nx;
+    tank.y = ny;
+    tank.treadPhase = (tank.treadPhase + speed * 0.25) % 100;
+    return true;
+  }
+
+  // Smooth corner-assist slide (up to 16px) so grazing a brick corner glides right into the lane!
+  const maxNudge = 16;
+  if (dir === 0 || dir === 2) {
+    for (let d = 2; d <= maxNudge; d += 2) {
+      if (!rectCollidesMap(tank.x - d, ny, tank.ship) && !collidesOtherTanks(tank, tank.x - d, ny)) {
+        tank.x -= Math.min(speed, d);
+        tank.treadPhase += 0.3;
+        return true;
+      }
+      if (!rectCollidesMap(tank.x + d, ny, tank.ship) && !collidesOtherTanks(tank, tank.x + d, ny)) {
+        tank.x += Math.min(speed, d);
+        tank.treadPhase += 0.3;
+        return true;
+      }
+    }
+  } else {
+    for (let d = 2; d <= maxNudge; d += 2) {
+      if (!rectCollidesMap(nx, tank.y - d, tank.ship) && !collidesOtherTanks(tank, nx, tank.y - d)) {
+        tank.y -= Math.min(speed, d);
+        tank.treadPhase += 0.3;
+        return true;
+      }
+      if (!rectCollidesMap(nx, tank.y + d, tank.ship) && !collidesOtherTanks(tank, nx, tank.y + d)) {
+        tank.y += Math.min(speed, d);
+        tank.treadPhase += 0.3;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Fire bullet carrying the EXACT tank corridor [corridorMin, corridorMax]
+// Guarantees 100% symmetric brick clearing across tank hitbox width!
+function fireBullet(owner, isPlayer) {
+  const maxActive = isPlayer ? (owner.mega ? 3 : (owner.tier >= 2 ? 2 : 1)) : 1;
+  let active = 0;
+  for (const b of bullets) if (b.owner === owner) active++;
+  if (active >= maxActive) return false;
+
+  const dir = owner.dir;
+  const cx = owner.x + TILE / 2 + DX[dir] * (TILE * 0.42);
+  const cy = owner.y + TILE / 2 + DY[dir] * (TILE * 0.42);
+
+  // Store the EXACT perpendicular corridor bounds of the firing tank's collision hitbox
+  const corridorMin = (dir === 0 || dir === 2) ? (owner.x + HIT_PAD) : (owner.y + HIT_PAD);
+  const corridorMax = (dir === 0 || dir === 2) ? (owner.x + TILE - HIT_PAD) : (owner.y + TILE - HIT_PAD);
+
+  const speed = isPlayer
+    ? (owner.mega ? 16.5 : (owner.tier >= 1 ? 14.5 : 11.2))
+    : (owner.type === 2 ? 12.5 : 9.5);
+
+  const canBreakSteel = isPlayer ? (owner.tier >= 3 || owner.mega) : false;
+  const depth = isPlayer ? ((owner.tier >= 2 || owner.mega) ? 2 : 1) : 1;
+
+  bullets.push({
+    owner,
+    isPlayer,
+    x: cx,
+    y: cy,
+    dir,
+    speed,
+    canBreakSteel,
+    depth,
+    mega: isPlayer && owner.mega,
+    corridorMin,
+    corridorMax,
+    alive: true
+  });
+
+  owner.recoil = 5;
+  if (isPlayer) {
+    SFX.shoot(owner.mega);
+    GP.rumble(owner.id, 0.12, 0.18, 55);
+  }
+  return true;
+}
+
+// =========================================================================
+// 9. POWER-UPS — INCLUDING MARIO MUSHROOM & AIRSTRIKE!
+// =========================================================================
+function spawnPowerUp() {
+  // Weighted selection so new MUSHROOM and AIRSTRIKE appear generously!
+  const pool = [
+    "MUSHROOM", "MUSHROOM", "MUSHROOM",
+    "AIRSTRIKE", "AIRSTRIKE", "AIRSTRIKE",
+    "STAR", "STAR",
+    "GUN",
+    "SHIP",
+    "HELMET",
+    "SHOVEL",
+    "CLOCK",
+    "GRENADE",
+    "TANK"
+  ];
+  const type = pool[Math.floor(Math.random() * pool.length)];
+  // Find open tile not on eagle
+  for (let tries = 0; tries < 40; tries++) {
+    const c = 1 + Math.floor(Math.random() * 11);
+    const r = 1 + Math.floor(Math.random() * 10);
+    const sr = r * 4 + 1, sc = c * 4 + 1;
+    if (subGrid[sr][sc] !== C_WATER && subGrid[sr][sc] !== C_EAGLE) {
+      powerups.push({
+        type,
+        x: c * TILE,
+        y: r * TILE,
+        timer: 660 // 11 seconds
+      });
+      return;
+    }
+  }
+}
+
+function triggerAirstrike(player) {
+  SFX.airstrikeStart();
+  GP.rumble(player.id, 0.5, 0.85, 450);
+  screenShake = Math.max(screenShake, 12);
+
+  // Build list of targeted drop coordinates (every active enemy + 6 tactical carpet bombs!)
+  const targets = [];
+  enemies.forEach(e => {
+    if (e.alive) {
+      targets.push({ x: e.x + TILE / 2, y: e.y + TILE / 2, enemy: e, dropped: false });
+    }
+  });
+  for (let i = 0; i < 6; i++) {
+    targets.push({
+      x: (1 + Math.random() * 11) * TILE,
+      y: (1 + Math.random() * 8.5) * TILE,
+      enemy: null,
+      dropped: false
+    });
+  }
+
+  // V-Formation of 3 fighter-bombers flying from bottom-left to top-right
+  airstrikes.push({
+    owner: player,
+    progress: 0,      // 0..1 across battlefield
+    speed: 0.0125,    // ~80 frames (~1.35s) dramatic flyover
+    targets,
+    bombs: []         // falling bomb animations
+  });
+}
+
+function applyPowerUp(p, pu) {
+  p.score += 500;
+  if (p.score > hiScore) { hiScore = p.score; SafeStore.set("bc1990_hiscore", hiScore); }
+  spawnPopup(pu.x + TILE / 2, pu.y, "+500", "#fde047");
+
+  switch (pu.type) {
+    case "MUSHROOM": {
+      // MARIO-STYLE SUPER UPGRADE!
+      p.mega = true;
+      p.megaArmor = 2; // Absorbs 2 hits (steps down like Mario shrinking!)
+      p.megaGrowAnim = 42;
+      p.tier = Math.min(3, Math.max(2, p.tier + 1));
+      SFX.mushroomGrow();
+      GP.rumble(p.id, 0.35, 0.65, 220);
+      spawnPopup(p.x + TILE / 2, p.y - 26, "СУПЕР-ГРИБ! MEGA TANK!", "#ff4d6d");
+      spawnRingBurst(p.x + TILE / 2, p.y + TILE / 2, "#fbbf24", 26);
+      break;
+    }
+    case "AIRSTRIKE": {
+      spawnPopup(p.x + TILE / 2, p.y - 26, "АВИАНАЛЁТ!", "#38bdf8");
+      triggerAirstrike(p);
+      break;
+    }
+    case "STAR":
+      p.tier = Math.min(3, p.tier + 1);
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "УРОВЕНЬ ТАНКА +1", "#facc15");
+      break;
+    case "GUN":
+      p.tier = 3;
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "СУПЕР-ПУШКА!", "#fb923c");
+      break;
+    case "SHIP":
+      p.ship = true;
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "КОРАБЛЬ + БРОНЯ", "#38bdf8");
+      break;
+    case "HELMET":
+      p.shieldTimer = 600;
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "ЩИТ 10 СЕК", "#e2e8f0");
+      break;
+    case "SHOVEL":
+      shovelTimer = 1080;
+      setEagleFortress(C_STEEL);
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "СТАЛЬНАЯ БАЗА!", "#94a3b8");
+      break;
+    case "CLOCK":
+      freezeTimer = 720;
+      SFX.bonus();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "ЗАМОРОЗКА ВРАГОВ", "#67e8f9");
+      break;
+    case "GRENADE":
+      SFX.explode(true);
+      screenShake = 14;
+      GP.rumble(p.id, 0.4, 0.7, 250);
+      spawnPopup(p.x + TILE / 2, p.y - 26, "ГРАНАТА!", "#ef4444");
+      enemies.forEach(e => {
+        if (e.alive) killEnemy(e, p);
+      });
+      break;
+    case "TANK":
+      p.lives++;
+      SFX.oneUp();
+      spawnPopup(p.x + TILE / 2, p.y - 26, "+1 ЖИЗНЬ (1UP)", "#4ade80");
+      break;
+  }
+}
+
+function killEnemy(e, killerPlayer) {
+  if (!e.alive) return;
+  e.alive = false;
+  const pts = (e.type + 1) * 100;
+  if (killerPlayer) {
+    killerPlayer.score += pts;
+    killerPlayer.kills[e.type]++;
+    if (killerPlayer.score > hiScore) {
+      hiScore = killerPlayer.score;
+      SafeStore.set("bc1990_hiscore", hiScore);
+    }
+  }
+  if (e.isBonus) {
+    e.isBonus = false;
+    spawnPowerUp();
+  }
+  SFX.explode(true);
+  spawnExplosion(e.x + TILE / 2, e.y + TILE / 2, 1.35);
+  spawnPopup(e.x + TILE / 2, e.y + TILE / 2, "+" + pts, "#ffffff");
+  screenShake = Math.max(screenShake, 7);
+}
+
+function damagePlayer(p) {
+  if (!p.alive || p.shieldTimer > 0) return;
+
+  // Ship absorbs 1 hit first
+  if (p.ship) {
+    p.ship = false;
+    p.shieldTimer = 110;
+    SFX.hitSteel();
+    spawnRingBurst(p.x + TILE / 2, p.y + TILE / 2, "#38bdf8", 16);
+    spawnPopup(p.x + TILE / 2, p.y, "ЩИТ КОРАБЛЯ СНЯТ!", "#38bdf8");
+    GP.rumble(p.id, 0.3, 0.4, 140);
+    return;
+  }
+
+  // Mario Mushroom Mega Mode absorbs hits & shrinks down instead of dying!
+  if (p.mega && p.megaArmor > 0) {
+    p.megaArmor--;
+    p.shieldTimer = 135;
+    p.megaGrowAnim = 30;
+    SFX.mushroomShrink();
+    GP.rumble(p.id, 0.4, 0.65, 220);
+    spawnRingBurst(p.x + TILE / 2, p.y + TILE / 2, "#f97316", 20);
+    if (p.megaArmor <= 0) {
+      p.mega = false;
+      p.tier = Math.max(1, p.tier - 1);
+      spawnPopup(p.x + TILE / 2, p.y - 12, "MEGA СНЯТ!", "#fb923c");
+    } else {
+      spawnPopup(p.x + TILE / 2, p.y - 12, "MEGA БРОНЯ -1", "#fde047");
+    }
+    return;
+  }
+
+  // Destroy player tank
+  p.alive = false;
+  p.lives--;
+  p.tier = 0;
+  p.mega = false;
+  p.megaArmor = 0;
+  p.ship = false;
+  SFX.explode(true);
+  spawnExplosion(p.x + TILE / 2, p.y + TILE / 2, 1.55);
+  screenShake = Math.max(screenShake, 12);
+  GP.rumble(p.id, 0.6, 0.9, 320);
+
+  if (p.lives > 0) {
+    p.respawnTimer = 85;
+  }
+}
+
+// =========================================================================
+// 10. VISUAL EFFECTS (Particles, Explosions, Popups, Airstrike)
+// =========================================================================
+function spawnExplosion(x, y, scale = 1) {
+  const count = Math.floor(24 * scale);
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = (1.5 + Math.random() * 5.2) * scale;
+    const colors = ["#fff7ed", "#fde047", "#fb923c", "#ef4444", "#7f1d1d"];
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      r: (3 + Math.random() * 7) * scale,
+      life: 18 + Math.floor(Math.random() * 20),
+      maxLife: 38,
+      color: colors[Math.floor(Math.random() * colors.length)]
+    });
+  }
+  particles.push({
+    x, y, vx: 0, vy: 0, r: 10 * scale, maxR: 54 * scale,
+    life: 16, maxLife: 16, ring: true, color: "#fef08a"
+  });
+}
+
+function spawnRingBurst(x, y, color, count = 18) {
+  for (let i = 0; i < count; i++) {
+    const a = (Math.PI * 2 * i) / count;
+    particles.push({
+      x, y, vx: Math.cos(a) * 4.5, vy: Math.sin(a) * 4.5,
+      r: 5, life: 24, maxLife: 24, color
+    });
+  }
+  particles.push({ x, y, vx: 0, vy: 0, r: 12, maxR: 68, life: 22, maxLife: 22, ring: true, color });
+}
+
+function spawnPopup(x, y, text, color = "#fff") {
+  popups.push({ x, y, text, color, life: 68, maxLife: 68 });
+}
+
+// =========================================================================
+// 11. MAIN UPDATE LOOP
+// =========================================================================
+function getPlayerControls(id) {
+  const g = GP.state[id];
+  let up = g.up, down = g.down, left = g.left, right = g.right, fire = g.fire, fireTap = g.fireTap;
+
+  if (id === 0) {
+    if (keys.has("KeyW") || (numPlayers === 1 && keys.has("ArrowUp"))) up = true;
+    if (keys.has("KeyS") || (numPlayers === 1 && keys.has("ArrowDown"))) down = true;
+    if (keys.has("KeyA") || (numPlayers === 1 && keys.has("ArrowLeft"))) left = true;
+    if (keys.has("KeyD") || (numPlayers === 1 && keys.has("ArrowRight"))) right = true;
+    if (keys.has("Space") || keys.has("KeyJ") || keys.has("KeyK") || (numPlayers === 1 && keys.has("Enter"))) fire = true;
+    if (justPressedKeys.has("Space") || justPressedKeys.has("KeyJ") || (numPlayers === 1 && justPressedKeys.has("Enter"))) fireTap = true;
+  } else {
+    if (keys.has("ArrowUp") || keys.has("KeyI")) up = true;
+    if (keys.has("ArrowDown") || keys.has("KeyK")) down = true;
+    if (keys.has("ArrowLeft") || keys.has("KeyJ")) left = true;
+    if (keys.has("ArrowRight") || keys.has("KeyL")) right = true;
+    if (keys.has("Enter") || keys.has("Numpad0") || keys.has("Slash")) fire = true;
+    if (justPressedKeys.has("Enter") || justPressedKeys.has("Numpad0")) fireTap = true;
+  }
+  return { up, down, left, right, fire, fireTap };
+}
+
+function updateTitle() {
+  const g0 = GP.state[0], g1 = GP.state[1];
+  const up = justPressedKeys.has("ArrowUp") || justPressedKeys.has("KeyW") || g0.dirTap === 0 || g1.dirTap === 0;
+  const down = justPressedKeys.has("ArrowDown") || justPressedKeys.has("KeyS") || g0.dirTap === 2 || g1.dirTap === 2;
+  const left = justPressedKeys.has("ArrowLeft") || justPressedKeys.has("KeyA") || g0.dirTap === 3 || g1.dirTap === 3;
+  const right = justPressedKeys.has("ArrowRight") || justPressedKeys.has("KeyD") || g0.dirTap === 1 || g1.dirTap === 1;
+  const confirm = justPressedKeys.has("Enter") || justPressedKeys.has("Space") || g0.confirmTap || g1.confirmTap;
+
+  if (up) { titleCursor = (titleCursor + 3) % 4; SFX.uiMove(); }
+  if (down) { titleCursor = (titleCursor + 1) % 4; SFX.uiMove(); }
+
+  if (titleCursor === 2) {
+    if (left) { selectedStage = selectedStage <= 1 ? 20 : selectedStage - 1; SFX.uiMove(); }
+    if (right) { selectedStage = selectedStage >= 20 ? 1 : selectedStage + 1; SFX.uiMove(); }
+  }
+
+  if (confirm) {
+    SFX.uiSelect();
+    if (titleCursor === 0) startNewGame(1, selectedStage, false);
+    else if (titleCursor === 1) startNewGame(2, selectedStage, false);
+    else if (titleCursor === 2) startNewGame(1, selectedStage, false);
+    else if (titleCursor === 3) gameState = ST_EDITOR;
+  }
+}
+
+function updateEditor() {
+  const g0 = GP.state[0];
+  const up = justPressedKeys.has("ArrowUp") || justPressedKeys.has("KeyW") || g0.dirTap === 0;
+  const down = justPressedKeys.has("ArrowDown") || justPressedKeys.has("KeyS") || g0.dirTap === 2;
+  const left = justPressedKeys.has("ArrowLeft") || justPressedKeys.has("KeyA") || g0.dirTap === 3;
+  const right = justPressedKeys.has("ArrowRight") || justPressedKeys.has("KeyD") || g0.dirTap === 1;
+
+  if (up) { edCurR = (edCurR + 12) % 13; SFX.uiMove(); }
+  if (down) { edCurR = (edCurR + 1) % 13; SFX.uiMove(); }
+  if (left) { edCurC = (edCurC + 12) % 13; SFX.uiMove(); }
+  if (right) { edCurC = (edCurC + 1) % 13; SFX.uiMove(); }
+
+  // Cycle brush: Y button or Tab or Q
+  if (justPressedKeys.has("Tab") || justPressedKeys.has("KeyQ") || g0.yTap) {
+    edBrush = (edBrush + 1) % ED_CHARS.length;
+    SFX.uiMove();
+  }
+  // Paint tile: Space / A / X
+  if (justPressedKeys.has("Space") || g0.fireTap) {
+    edGrid[edCurR][edCurC] = ED_CHARS[edBrush];
+    protectEditorSpawns();
+    saveEditorMap();
+    SFX.hitBrick();
+  }
+  // Start playing custom map: Enter / Start
+  if (justPressedKeys.has("Enter") || g0.pauseTap) {
+    saveEditorMap();
+    SFX.uiSelect();
+    startNewGame(1, 1, true);
+  }
+  // Exit editor: Escape
+  if (justPressedKeys.has("Escape")) {
+    saveEditorMap();
+    gameState = ST_TITLE;
+  }
+}
+
+function updatePlaying() {
+  // Check Pause
+  if (justPressedKeys.has("Escape") || justPressedKeys.has("KeyP") || GP.state[0].pauseTap || GP.state[1].pauseTap) {
+    pauseCursor = 0;
+    gameState = ST_PAUSED;
+    SFX.uiSelect();
+    return;
+  }
+
+  // Timers
+  if (freezeTimer > 0) freezeTimer--;
+  if (shovelTimer > 0) {
+    shovelTimer--;
+    if (shovelTimer === 0) setEagleFortress(C_BRICK);
+    else if (shovelTimer < 180 && shovelTimer % 16 === 0) {
+      setEagleFortress((Math.floor(shovelTimer / 16) % 2 === 0) ? C_STEEL : C_BRICK);
+    }
+  }
+  if (screenShake > 0) screenShake *= 0.86;
+  if (screenShake < 0.25) screenShake = 0;
+
+  // Spawn enemies (up to 4 on screen at once, or 5 in stages 11-20)
+  const maxActiveEnemies = currentStage >= 11 ? 5 : 4;
+  if (enemiesRemainingToSpawn > 0 && enemies.length < maxActiveEnemies) {
+    spawnTimer--;
+    if (spawnTimer <= 0) {
+      const spCols = [0, 6, 12];
+      const sc = spCols[spawnPointIdx % 3];
+      spawnPointIdx++;
+      const sx = sc * TILE, sy = 0;
+      if (!collidesOtherTanks(null, sx, sy)) {
+        const idx = 20 - enemiesRemainingToSpawn;
+        const type = enemyQueue[idx] || 0;
+        // 5 red bonus tanks per stage (#3, #7, #11, #15, #18)!
+        const isBonus = (idx === 2 || idx === 6 || idx === 10 || idx === 14 || idx === 17);
+        enemies.push({
+          x: sx, y: sy, dir: 2,
+          type,
+          hp: type === 3 ? 4 : 1,
+          speed: type === 1 ? 4.4 : (type === 3 ? 2.4 : 2.9),
+          isBonus,
+          alive: true,
+          ship: false,
+          fireTimer: 35 + Math.floor(Math.random() * 55),
+          turnTimer: 30 + Math.floor(Math.random() * 70),
+          treadPhase: 0,
+          recoil: 0
+        });
+        enemiesRemainingToSpawn--;
+        spawnRingBurst(sx + TILE / 2, sy + TILE / 2, "#f8fafc", 10);
+        spawnTimer = Math.max(55, 115 - currentStage * 3);
+      } else {
+        spawnTimer = 25;
+      }
+    }
+  }
+
+  // Update Players
+  for (const p of players) {
+    if (!p.alive) {
+      if (p.lives > 0 && p.respawnTimer > 0) {
+        p.respawnTimer--;
+        if (p.respawnTimer === 0) respawnPlayer(p);
+      }
+      continue;
+    }
+    if (p.shieldTimer > 0) p.shieldTimer--;
+    if (p.fireCooldown > 0) p.fireCooldown--;
+    if (p.megaGrowAnim > 0) p.megaGrowAnim--;
+    if (p.recoil > 0) p.recoil--;
+
+    const ctrl = getPlayerControls(p.id);
+    const speed = (p.mega ? 4.65 : (p.tier >= 1 ? 4.0 : 3.65));
+
+    let moveDir = -1;
+    if (ctrl.up) moveDir = 0;
+    else if (ctrl.down) moveDir = 2;
+    else if (ctrl.left) moveDir = 3;
+    else if (ctrl.right) moveDir = 1;
+
+    if (moveDir !== -1) {
+      tryMoveTank(p, moveDir, speed);
+      if (isOnIce(p.x, p.y)) {
+        p.iceSlide = 14;
+        p.iceDir = moveDir;
+      } else {
+        p.iceSlide = 0;
+      }
+    } else if (p.iceSlide > 0) {
+      p.iceSlide--;
+      tryMoveTank(p, p.iceDir, speed * 0.65);
+    }
+
+    if ((ctrl.fireTap || ctrl.fire) && p.fireCooldown <= 0) {
+      if (fireBullet(p, true)) {
+        p.fireCooldown = p.mega ? 10 : (p.tier >= 2 ? 12 : 16);
+      }
+    }
+
+    // Power-up pickup check
+    for (let i = powerups.length - 1; i >= 0; i--) {
+      const pu = powerups[i];
+      if (Math.abs(p.x - pu.x) < TILE * 0.85 && Math.abs(p.y - pu.y) < TILE * 0.85) {
+        applyPowerUp(p, pu);
+        powerups.splice(i, 1);
+      }
+    }
+  }
+
+  // Update Enemies
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    if (e.recoil > 0) e.recoil--;
+    if (freezeTimer > 0) continue;
+
+    e.turnTimer--;
+    const moved = tryMoveTank(e, e.dir, e.speed);
+    if (!moved || e.turnTimer <= 0) {
+      // Bias slightly toward Eagle (bottom center)
+      const choices = [0, 1, 2, 3];
+      if (Math.random() < 0.42) {
+        if (e.y < 11 * TILE) e.dir = 2;
+        else e.dir = (e.x < 6 * TILE) ? 1 : 3;
+      } else {
+        e.dir = choices[Math.floor(Math.random() * 4)];
+      }
+      e.turnTimer = 35 + Math.floor(Math.random() * 75);
+    }
+
+    e.fireTimer--;
+    if (e.fireTimer <= 0) {
+      fireBullet(e, false);
+      e.fireTimer = Math.max(32, 85 - currentStage * 2) + Math.floor(Math.random() * 50);
+    }
+  }
+  enemies = enemies.filter(e => e.alive);
+
+  // Update Bullets (with 100% SYMMETRIC FULL-CORRIDOR BRICK DESTRUCTION!)
+  for (const b of bullets) {
+    if (!b.alive) continue;
+    b.x += DX[b.dir] * b.speed;
+    b.y += DY[b.dir] * b.speed;
+
+    // Boundary check
+    if (b.x < 0 || b.x >= FIELD_SIZE || b.y < 0 || b.y >= FIELD_SIZE) {
+      b.alive = false;
+      spawnExplosion(Math.max(4, Math.min(FIELD_SIZE - 4, b.x)), Math.max(4, Math.min(FIELD_SIZE - 4, b.y)), 0.45);
+      if (b.isPlayer) SFX.hitSteel();
+      continue;
+    }
+
+    // Bullet vs Bullet
+    for (const o of bullets) {
+      if (o === b || !o.alive || o.isPlayer === b.isPlayer) continue;
+      if (Math.abs(b.x - o.x) < 16 && Math.abs(b.y - o.y) < 16) {
+        b.alive = false;
+        o.alive = false;
+        spawnExplosion((b.x + o.x) / 2, (b.y + o.y) / 2, 0.4);
+        break;
+      }
+    }
+    if (!b.alive) continue;
+
+    // Bullet vs Map (SYMMETRIC FULL TANK-CORRIDOR SCAN & DESTROY!)
+    const vertical = (b.dir === 0 || b.dir === 2);
+    let hitWall = false, hitSteel = false, hitBrick = false, hitEagle = false;
+
+    if (vertical) {
+      const hitRow = Math.floor(b.y / SUB);
+      if (hitRow >= 0 && hitRow < GRID_SUB) {
+        // Compute exact corridor columns spanning the firing tank's ENTIRE hitbox width!
+        const minSub = Math.max(0, Math.floor(b.corridorMin / SUB));
+        const maxSub = Math.min(GRID_SUB - 1, Math.floor((b.corridorMax - 0.01) / SUB));
+        const centerMin = Math.max(0, Math.round(b.x / SUB) - 2);
+        const centerMax = Math.min(GRID_SUB - 1, centerMin + 3);
+        const cStart = Math.min(minSub, centerMin);
+        const cEnd   = Math.max(maxSub, centerMax);
+
+        // Scan across the tank's corridor (minSub..maxSub) so NO edge brick can be missed!
+        for (let sc = minSub; sc <= maxSub; sc++) {
+          const v = subGrid[hitRow][sc];
+          if (v === C_BRICK || v === C_STEEL || v === C_EAGLE) {
+            hitWall = true;
+            if (v === C_EAGLE) hitEagle = true;
+          }
+        }
+        if (hitWall) {
+          // Blast symmetrically across cStart..cEnd (and depth rows for high-tier shells!)
+          for (let d = 0; d < b.depth; d++) {
+            const sr = hitRow + DY[b.dir] * d;
+            if (sr < 0 || sr >= GRID_SUB) continue;
+            for (let sc = cStart; sc <= cEnd; sc++) {
+              const v = subGrid[sr][sc];
+              if (v === C_BRICK) { subGrid[sr][sc] = C_EMPTY; hitBrick = true; }
+              else if (v === C_STEEL) {
+                if (b.canBreakSteel) { subGrid[sr][sc] = C_EMPTY; hitBrick = true; }
+                else hitSteel = true;
+              } else if (v === C_EAGLE) {
+                hitEagle = true;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      const hitCol = Math.floor(b.x / SUB);
+      if (hitCol >= 0 && hitCol < GRID_SUB) {
+        const minSub = Math.max(0, Math.floor(b.corridorMin / SUB));
+        const maxSub = Math.min(GRID_SUB - 1, Math.floor((b.corridorMax - 0.01) / SUB));
+        const centerMin = Math.max(0, Math.round(b.y / SUB) - 2);
+        const centerMax = Math.min(GRID_SUB - 1, centerMin + 3);
+        const rStart = Math.min(minSub, centerMin);
+        const rEnd   = Math.max(maxSub, centerMax);
+
+        for (let sr = minSub; sr <= maxSub; sr++) {
+          const v = subGrid[sr][hitCol];
+          if (v === C_BRICK || v === C_STEEL || v === C_EAGLE) {
+            hitWall = true;
+            if (v === C_EAGLE) hitEagle = true;
+          }
+        }
+        if (hitWall) {
+          for (let d = 0; d < b.depth; d++) {
+            const sc = hitCol + DX[b.dir] * d;
+            if (sc < 0 || sc >= GRID_SUB) continue;
+            for (let sr = rStart; sr <= rEnd; sr++) {
+              const v = subGrid[sr][sc];
+              if (v === C_BRICK) { subGrid[sr][sc] = C_EMPTY; hitBrick = true; }
+              else if (v === C_STEEL) {
+                if (b.canBreakSteel) { subGrid[sr][sc] = C_EMPTY; hitBrick = true; }
+                else hitSteel = true;
+              } else if (v === C_EAGLE) {
+                hitEagle = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (hitWall) {
+      b.alive = false;
+      spawnExplosion(b.x, b.y, b.mega ? 0.8 : 0.55);
+      if (hitEagle && eagleAlive) {
+        eagleAlive = false;
+        setTileInSubGrid(12, 6, C_EAGLE_DEAD);
+        SFX.explode(true);
+        spawnExplosion(6.5 * TILE, 12.5 * TILE, 2.2);
+        screenShake = 20;
+        triggerGameOver();
+      } else if (b.isPlayer) {
+        if (hitBrick) SFX.hitBrick();
+        else if (hitSteel) SFX.hitSteel();
+      }
+      continue;
+    }
+
+    // Bullet vs Tanks
+    if (b.isPlayer) {
+      for (const e of enemies) {
+        if (!e.alive) continue;
+        if (b.x > e.x + 4 && b.x < e.x + TILE - 4 && b.y > e.y + 4 && b.y < e.y + TILE - 4) {
+          b.alive = false;
+          if (e.isBonus) {
+            e.isBonus = false;
+            spawnPowerUp();
+          }
+          const dmg = b.mega ? 2 : 1;
+          e.hp -= dmg;
+          if (e.hp <= 0) {
+            killEnemy(e, b.owner);
+          } else {
+            SFX.hitSteel();
+            spawnExplosion(b.x, b.y, 0.55);
+          }
+          break;
+        }
+      }
+    } else {
+      for (const p of players) {
+        if (!p.alive) continue;
+        if (b.x > p.x + 6 && b.x < p.x + TILE - 6 && b.y > p.y + 6 && b.y < p.y + TILE - 6) {
+          b.alive = false;
+          damagePlayer(p);
+          break;
+        }
+      }
+    }
+  }
+  bullets = bullets.filter(b => b.alive);
+
+  // Update Power-ups
+  for (let i = powerups.length - 1; i >= 0; i--) {
+    powerups[i].timer--;
+    if (powerups[i].timer <= 0) powerups.splice(i, 1);
+  }
+
+  // Update AIRSTRIKES (3-Jet Bomber Squadron!)
+  for (let i = airstrikes.length - 1; i >= 0; i--) {
+    const as = airstrikes[i];
+    as.progress += as.speed;
+
+    // Leader jet world position (flies diagonally from bottom-left to top-right across battlefield)
+    const leadX = -180 + as.progress * (FIELD_SIZE + 440);
+    const leadY = FIELD_SIZE + 140 - as.progress * (FIELD_SIZE + 380);
+
+    // Drop bombs as squadron sweeps across targets!
+    for (const t of as.targets) {
+      if (t.dropped) continue;
+      // Trigger bomb release when jet diagonal sweep reaches target
+      const targetProgress = ((t.x + 180) / (FIELD_SIZE + 440) + (FIELD_SIZE + 140 - t.y) / (FIELD_SIZE + 380)) * 0.5;
+      if (as.progress >= targetProgress - 0.12) {
+        t.dropped = true;
+        SFX.bombDrop();
+        as.bombs.push({
+          x: t.x, y: t.y,
+          startX: leadX, startY: leadY,
+          timer: 18, maxTimer: 18,
+          enemy: t.enemy
+        });
+      }
+    }
+
+    // Update falling bombs
+    for (let j = as.bombs.length - 1; j >= 0; j--) {
+      const bm = as.bombs[j];
+      bm.timer--;
+      if (bm.timer <= 0) {
+        // DETONATE!
+        SFX.explode(true);
+        screenShake = Math.max(screenShake, 11);
+        spawnExplosion(bm.x, bm.y, 1.65);
+        craters.push({ x: bm.x, y: bm.y, r: 24 + Math.random() * 14, life: 220 });
+        // Blast any enemy within radius (110px) or direct target!
+        for (const e of enemies) {
+          if (!e.alive) continue;
+          const dist = Math.hypot((e.x + TILE / 2) - bm.x, (e.y + TILE / 2) - bm.y);
+          if (e === bm.enemy || dist < 115) {
+            killEnemy(e, as.owner);
+          }
+        }
+        as.bombs.splice(j, 1);
+      }
+    }
+
+    if (as.progress >= 1.18 && as.bombs.length === 0) {
+      airstrikes.splice(i, 1);
+    }
+  }
+
+  // Update Craters, Particles, Popups
+  for (let i = craters.length - 1; i >= 0; i--) {
+    craters[i].life--;
+    if (craters[i].life <= 0) craters.splice(i, 1);
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.x += pt.vx; pt.y += pt.vy;
+    pt.life--;
+    if (pt.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = popups.length - 1; i >= 0; i--) {
+    popups[i].y -= 0.85;
+    popups[i].life--;
+    if (popups[i].life <= 0) popups.splice(i, 1);
+  }
+
+  // Check Game Over (all players out of lives)
+  if (players.every(p => !p.alive && p.lives <= 0)) {
+    triggerGameOver();
+    return;
+  }
+
+  // Check Stage Clear
+  if (enemiesRemainingToSpawn === 0 && enemies.length === 0 && airstrikes.length === 0) {
+    stageClearTimer++;
+    if (stageClearTimer > 110) {
+      tallyTimer = 0;
+      tallyStageBonus = 1000 * currentStage;
+      players.forEach(p => { if (p.lives > 0) p.score += tallyStageBonus; });
+      gameState = ST_TALLY;
+      SFX.bonus();
+    }
+  }
+}
+
+function triggerGameOver() {
+  if (gameState === ST_GAMEOVER) return;
+  gameState = ST_GAMEOVER;
+  gameOverY = H;
+  SFX.gameOver();
+}
+
+function updatePaused() {
+  const g0 = GP.state[0], g1 = GP.state[1];
+  const up = justPressedKeys.has("ArrowUp") || justPressedKeys.has("KeyW") || g0.dirTap === 0 || g1.dirTap === 0;
+  const down = justPressedKeys.has("ArrowDown") || justPressedKeys.has("KeyS") || g0.dirTap === 2 || g1.dirTap === 2;
+  const confirm = justPressedKeys.has("Enter") || justPressedKeys.has("Space") || g0.confirmTap || g1.confirmTap;
+  const unpause = justPressedKeys.has("Escape") || justPressedKeys.has("KeyP");
+
+  if (up) { pauseCursor = (pauseCursor + 2) % 3; SFX.uiMove(); }
+  if (down) { pauseCursor = (pauseCursor + 1) % 3; SFX.uiMove(); }
+  if (unpause) { gameState = ST_PLAYING; SFX.uiSelect(); return; }
+
+  if (confirm) {
+    SFX.uiSelect();
+    if (pauseCursor === 0) gameState = ST_PLAYING;
+    else if (pauseCursor === 1) startStageFlow();
+    else gameState = ST_TITLE;
+  }
+}
+
+function updateTally() {
+  tallyTimer++;
+  const confirm = justPressedKeys.has("Enter") || justPressedKeys.has("Space") || GP.state[0].confirmTap || GP.state[1].confirmTap;
+  if (tallyTimer > 220 || (tallyTimer > 55 && confirm)) {
+    if (customMapActive) {
+      gameState = ST_TITLE;
+    } else if (currentStage >= STAGES_DATA.length) {
+      gameState = ST_VICTORY;
+      SFX.oneUp();
+    } else {
+      currentStage++;
+      startStageFlow();
+    }
+  }
+}
+
+function updateGameOver() {
+  if (gameOverY > H / 2 - 40) gameOverY -= 6;
+  const confirm = justPressedKeys.has("Enter") || justPressedKeys.has("Space") || GP.state[0].confirmTap || GP.state[1].confirmTap;
+  if (gameOverY <= H / 2 - 40 && confirm) {
+    SFX.uiSelect();
+    gameState = ST_TITLE;
+  }
+}
+
+// =========================================================================
+// 12. FULL-HD RENDERING ENGINE
+// =========================================================================
+function drawTank(x, y, dir, bodyColor, darkColor, accentColor, tier = 0, treadPhase = 0, isMega = false, hasShip = false, shieldTimer = 0, recoil = 0, growAnim = 0) {
+  ctx.save();
+  const cx = x + TILE / 2;
+  const cy = y + TILE / 2;
+  ctx.translate(cx, cy);
+
+  // Subtle growth pulse on Mario Mushroom upgrade!
+  if (growAnim > 0) {
+    const s = 1 + Math.sin(growAnim * 0.6) * 0.16;
+    ctx.scale(s, s);
+  } else if (isMega) {
+    ctx.scale(1.06, 1.06);
+  }
+
+  // Mega Golden Aura
+  if (isMega) {
+    ctx.save();
+    ctx.strokeStyle = (Math.floor(tick / 4) % 2 === 0) ? "#fde047" : "#fb7185";
+    ctx.lineWidth = 3;
+    ctx.shadowColor = "#fbbf24";
+    ctx.shadowBlur = 14;
+    ctx.strokeRect(-33, -33, 66, 66);
+    ctx.restore();
+  }
+
+  // Rotate to face direction (0=UP, 1=RIGHT, 2=DOWN, 3=LEFT)
+  ctx.rotate(dir * Math.PI / 2);
+
+  // Ground shadow
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.fillRect(-29, -27, 62, 60);
+
+  // Left & Right Treads
+  ctx.fillStyle = "#1f2937";
+  ctx.fillRect(-31, -30, 14, 60);
+  ctx.fillRect(17, -30, 14, 60);
+
+  // Animated tread links
+  ctx.fillStyle = isMega ? "#f59e0b" : "#4b5563";
+  const off = Math.floor(treadPhase * 4) % 10;
+  for (let ty = -28 + off; ty < 28; ty += 10) {
+    ctx.fillRect(-30, ty, 12, 4);
+    ctx.fillRect(18, ty, 12, 4);
+  }
+
+  // Main Armored Hull
+  ctx.fillStyle = isMega ? "#dc2626" : bodyColor;
+  ctx.fillRect(-18, -25, 36, 50);
+  ctx.fillStyle = isMega ? "#f59e0b" : darkColor;
+  ctx.fillRect(-14, -21, 28, 42);
+
+  // Armored shoulders for Mega / high tier
+  if (isMega || tier >= 2) {
+    ctx.fillStyle = isMega ? "#fde047" : accentColor;
+    ctx.fillRect(-20, -18, 5, 36);
+    ctx.fillRect(15, -18, 5, 36);
+  }
+
+  // Turret
+  ctx.fillStyle = isMega ? "#fbbf24" : bodyColor;
+  ctx.fillRect(-12, -13, 24, 26);
+  ctx.fillStyle = isMega ? "#fef08a" : accentColor;
+  ctx.fillRect(-7, -8, 14, 16);
+
+  // Gun Barrel(s) with Recoil!
+  const rec = recoil * 1.4;
+  ctx.fillStyle = isMega ? "#fef08a" : "#e5e7eb";
+  if (isMega) {
+    // Twin Heavy Mega Barrels!
+    ctx.fillRect(-8, -36 + rec, 5, 25);
+    ctx.fillRect(3, -36 + rec, 5, 25);
+    ctx.fillStyle = "#f97316";
+    ctx.fillRect(-9, -38 + rec, 7, 4);
+    ctx.fillRect(2, -38 + rec, 7, 4);
+  } else {
+    const bw = tier >= 3 ? 8 : 6;
+    ctx.fillRect(-bw / 2, -35 + rec, bw, 24);
+    if (tier >= 1) {
+      ctx.fillStyle = "#fde047";
+      ctx.fillRect(-bw / 2 - 1, -36 + rec, bw + 2, 4);
+    }
+  }
+
+  ctx.restore();
+
+  // Ship / Boat Shield Ring
+  if (hasShip) {
+    ctx.save();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Helmet Invincibility Shield
+  if (shieldTimer > 0) {
+    ctx.save();
+    ctx.strokeStyle = (Math.floor(tick / 3) % 2 === 0) ? "#ffffff" : "#38bdf8";
+    ctx.lineWidth = 3.5;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, 37, (tick * 0.15) % (Math.PI * 2), (tick * 0.15) % (Math.PI * 2) + Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawSubGrid(layer) {
+  // layer 0: ground/water/ice/brick/steel/eagle; layer 1: forest canopy on top!
+  for (let sr = 0; sr < GRID_SUB; sr++) {
+    for (let sc = 0; sc < GRID_SUB; sc++) {
+      const v = subGrid[sr][sc];
+      if (v === C_EMPTY) continue;
+      const px = FIELD_X + sc * SUB;
+      const py = FIELD_Y + sr * SUB;
+
+      if (layer === 0) {
+        if (v === C_BRICK) {
+          ctx.fillStyle = "#b45309";
+          ctx.fillRect(px, py, SUB, SUB);
+          ctx.fillStyle = "#d97706";
+          ctx.fillRect(px + 1, py + 1, SUB - 2, SUB / 2 - 1);
+          ctx.fillRect(px + ((sr % 2) ? 1 : 6), py + SUB / 2 + 1, SUB - 7, SUB / 2 - 2);
+          ctx.strokeStyle = "#451a03";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(px + 0.5, py + 0.5, SUB - 1, SUB - 1);
+        } else if (v === C_STEEL) {
+          ctx.fillStyle = "#64748b";
+          ctx.fillRect(px, py, SUB, SUB);
+          ctx.fillStyle = "#cbd5e1";
+          ctx.fillRect(px + 2, py + 2, SUB - 5, SUB - 5);
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillRect(px + 4, py + 4, SUB - 8, SUB - 8);
+          ctx.strokeStyle = "#334155";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(px + 0.5, py + 0.5, SUB - 1, SUB - 1);
+        } else if (v === C_WATER) {
+          const wave = Math.sin(tick * 0.08 + sr * 0.5 + sc * 0.4) > 0;
+          ctx.fillStyle = "#0369a1";
+          ctx.fillRect(px, py, SUB, SUB);
+          ctx.fillStyle = wave ? "#38bdf8" : "#0284c7";
+          ctx.fillRect(px + 2, py + (wave ? 4 : 10), SUB - 4, 3);
+        } else if (v === C_ICE) {
+          ctx.fillStyle = "#bae6fd";
+          ctx.fillRect(px, py, SUB, SUB);
+          ctx.fillStyle = "#e0f2fe";
+          ctx.fillRect(px + 2, py + 2, 6, 3);
+          ctx.fillRect(px + 9, py + 11, 6, 3);
+        }
+      } else if (layer === 1 && v === C_FOREST) {
+        ctx.fillStyle = "rgba(21, 128, 61, 0.88)";
+        ctx.fillRect(px, py, SUB, SUB);
+        ctx.fillStyle = "rgba(74, 222, 128, 0.55)";
+        ctx.fillRect(px + 3, py + 3, 6, 6);
+        ctx.fillRect(px + 10, py + 9, 5, 5);
+      }
+    }
+  }
+
+  // Draw Eagle Base icon cleanly on tile (12, 6)
+  if (layer === 0) {
+    const ex = FIELD_X + 6 * TILE;
+    const ey = FIELD_Y + 12 * TILE;
+    ctx.save();
+    ctx.fillStyle = "#111827";
+    ctx.fillRect(ex + 2, ey + 2, TILE - 4, TILE - 4);
+    if (eagleAlive) {
+      // Golden/Metallic Eagle Emblem
+      ctx.fillStyle = "#f59e0b";
+      ctx.beginPath();
+      ctx.moveTo(ex + 36, ey + 10);
+      ctx.lineTo(ex + 62, ey + 26);
+      ctx.lineTo(ex + 54, ey + 56);
+      ctx.lineTo(ex + 36, ey + 64);
+      ctx.lineTo(ex + 18, ey + 56);
+      ctx.lineTo(ex + 10, ey + 26);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#fef08a";
+      ctx.fillRect(ex + 28, ey + 20, 16, 26);
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(ex + 31, ey + 24, 4, 4);
+      ctx.fillRect(ex + 37, ey + 24, 4, 4);
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(ex + 33, ey + 31, 6, 5);
+    } else {
+      // Destroyed Eagle
+      ctx.fillStyle = "#475569";
+      ctx.fillRect(ex + 14, ey + 22, 44, 34);
+      ctx.strokeStyle = "#ef4444";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(ex + 14, ey + 14); ctx.lineTo(ex + 58, ey + 58);
+      ctx.moveTo(ex + 58, ey + 14); ctx.lineTo(ex + 14, ey + 58);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawPowerUp(pu) {
+  if (pu.timer < 120 && Math.floor(tick / 5) % 2 === 0) return;
+  const cx = FIELD_X + pu.x + TILE / 2;
+  const cy = FIELD_Y + pu.y + TILE / 2;
+  const pulse = 1 + Math.sin(tick * 0.16) * 0.07;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(pulse, pulse);
+
+  // Badge frame
+  const isSpecial = (pu.type === "MUSHROOM" || pu.type === "AIRSTRIKE");
+  ctx.fillStyle = isSpecial ? "#1e1b4b" : "#111827";
+  ctx.strokeStyle = pu.type === "MUSHROOM" ? "#fb7185" : (pu.type === "AIRSTRIKE" ? "#38bdf8" : "#facc15");
+  ctx.lineWidth = isSpecial ? 4 : 3;
+  ctx.shadowColor = ctx.strokeStyle;
+  ctx.shadowBlur = isSpecial ? 18 : 8;
+  ctx.beginPath();
+  ctx.roundRect(-28, -28, 56, 56, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  if (pu.type === "MUSHROOM") {
+    // MARIO-STYLE SUPER MUSHROOM!
+    // Stem
+    ctx.fillStyle = "#fde68a";
+    ctx.beginPath();
+    ctx.roundRect(-11, 2, 22, 18, 5);
+    ctx.fill();
+    // Cute eyes on stem
+    ctx.fillStyle = "#111827";
+    ctx.fillRect(-5, 7, 3, 7);
+    ctx.fillRect(2, 7, 3, 7);
+    // Red Cap
+    ctx.fillStyle = "#ef4444";
+    ctx.beginPath();
+    ctx.arc(0, 2, 20, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    // Iconic White Spots
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(0, -10, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-13, -3, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(13, -3, 4.5, 0, Math.PI * 2); ctx.fill();
+  } else if (pu.type === "AIRSTRIKE") {
+    // TACTICAL JET AIRSTRIKE EMBLEM!
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.stroke();
+    // Fighter Jet silhouette
+    ctx.fillStyle = "#e0f2fe";
+    ctx.beginPath();
+    ctx.moveTo(0, -21);
+    ctx.lineTo(5, -6);
+    ctx.lineTo(22, 4);
+    ctx.lineTo(22, 9);
+    ctx.lineTo(5, 5);
+    ctx.lineTo(4, 15);
+    ctx.lineTo(11, 19);
+    ctx.lineTo(11, 22);
+    ctx.lineTo(0, 18);
+    ctx.lineTo(-11, 22);
+    ctx.lineTo(-11, 19);
+    ctx.lineTo(-4, 15);
+    ctx.lineTo(-5, 5);
+    ctx.lineTo(-22, 9);
+    ctx.lineTo(-22, 4);
+    ctx.lineTo(-5, -6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillRect(-2, -12, 4, 8);
+  } else {
+    // Crisp high-contrast label icons for classic Tank 1990 power-ups
+    const icons = {
+      STAR: ["★", "#facc15"],
+      GUN: ["🔫", "#fb923c"],
+      SHIP: ["⛵", "#38bdf8"],
+      HELMET: ["🛡", "#e2e8f0"],
+      SHOVEL: ["⛏", "#94a3b8"],
+      CLOCK: ["⏱", "#67e8f9"],
+      GRENADE: ["💣", "#ef4444"],
+      TANK: ["1UP", "#4ade80"]
+    };
+    const [sym, col] = icons[pu.type] || ["?", "#fff"];
+    ctx.fillStyle = col;
+    ctx.font = pu.type === "TANK" ? "900 20px sans-serif" : "bold 30px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(sym, 0, 2);
+  }
+  ctx.restore();
+}
+
+function drawAirstrikes() {
+  for (const as of airstrikes) {
+    // Draw falling bombs + target crosshairs
+    for (const bm of as.bombs) {
+      const t = 1 - bm.timer / bm.maxTimer;
+      const bx = bm.startX + (bm.x - bm.startX) * t;
+      const by = bm.startY + (bm.y - bm.startY) * t;
+
+      // Red target reticle on ground
+      ctx.save();
+      ctx.strokeStyle = "#ef4444";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(FIELD_X + bm.x, FIELD_Y + bm.y, 26 * (1 - t * 0.5), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(FIELD_X + bm.x - 18, FIELD_Y + bm.y); ctx.lineTo(FIELD_X + bm.x + 18, FIELD_Y + bm.y);
+      ctx.moveTo(FIELD_X + bm.x, FIELD_Y + bm.y - 18); ctx.lineTo(FIELD_X + bm.x, FIELD_Y + bm.y + 18);
+      ctx.stroke();
+
+      // Falling bomb body
+      ctx.fillStyle = "#fde047";
+      ctx.beginPath();
+      ctx.arc(FIELD_X + bx, FIELD_Y + by, 6 + (1 - t) * 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Draw 3-Jet V-Formation flying diagonally across screen!
+    const leadX = FIELD_X - 180 + as.progress * (FIELD_SIZE + 440);
+    const leadY = FIELD_Y + FIELD_SIZE + 140 - as.progress * (FIELD_SIZE + 380);
+    const offsets = [[0, 0], [-115, 35], [-35, 115]];
+
+    for (const [ox, oy] of offsets) {
+      const jx = leadX + ox;
+      const jy = leadY + oy;
+
+      // Ground shadow
+      ctx.save();
+      ctx.translate(jx + 48, jy + 62);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      drawJetShape(ctx, 0.85);
+      ctx.restore();
+
+      // Contrail & Afterburner
+      ctx.save();
+      ctx.translate(jx, jy);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = "rgba(251, 146, 60, 0.85)";
+      ctx.beginPath();
+      ctx.moveTo(-8, 42); ctx.lineTo(0, 74 + Math.random() * 18); ctx.lineTo(8, 42);
+      ctx.closePath(); ctx.fill();
+
+      // Jet body
+      ctx.fillStyle = "#cbd5e1";
+      drawJetShape(ctx, 1.0);
+      // Wing stripes & cockpit
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(-42, 4, 14, 6);
+      ctx.fillRect(28, 4, 14, 6);
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath(); ctx.ellipse(0, -16, 6, 14, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawJetShape(c, s) {
+  c.beginPath();
+  c.moveTo(0, -56 * s);
+  c.lineTo(12 * s, -16 * s);
+  c.lineTo(58 * s, 14 * s);
+  c.lineTo(58 * s, 26 * s);
+  c.lineTo(14 * s, 16 * s);
+  c.lineTo(10 * s, 38 * s);
+  c.lineTo(26 * s, 48 * s);
+  c.lineTo(26 * s, 54 * s);
+  c.lineTo(0, 44 * s);
+  c.lineTo(-26 * s, 54 * s);
+  c.lineTo(-26 * s, 48 * s);
+  c.lineTo(-10 * s, 38 * s);
+  c.lineTo(-14 * s, 16 * s);
+  c.lineTo(-58 * s, 26 * s);
+  c.lineTo(-58 * s, 14 * s);
+  c.lineTo(-12 * s, -16 * s);
+  c.closePath();
+  c.fill();
+}
+
+function drawSidePanels() {
+  // ---- LEFT PANEL (x: 32..396) : XBOX STATUS, ACTIVE BONUSES, CONTROLS ----
+  ctx.save();
+  ctx.fillStyle = "#111622";
+  ctx.strokeStyle = "#263248";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.roundRect(32, 72, 364, 936, 16); ctx.fill(); ctx.stroke();
+
+  // Brand Header
+  ctx.fillStyle = "#f59e0b";
+  ctx.font = "900 32px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("BATTLE CITY", 214, 128);
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "700 16px sans-serif";
+  ctx.fillText("1990 FULL-HD XBOX EDITION", 214, 156);
+
+  // Xbox Controller Status Cards
+  for (let i = 0; i < 2; i++) {
+    const y = 186 + i * 74;
+    const ok = GP.connected[i];
+    ctx.fillStyle = ok ? "rgba(22, 163, 74, 0.22)" : "rgba(30, 41, 59, 0.7)";
+    ctx.strokeStyle = ok ? "#22c55e" : "#334155";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(54, y, 320, 58, 10); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = ok ? "#4ade80" : "#94a3b8";
+    ctx.font = "800 18px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(ok ? `🎮 XBOX P${i+1}: ПОДКЛЮЧЁН` : `🎮 XBOX P${i+1}: ОЖИДАНИЕ...`, 72, y + 26);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "500 13px sans-serif";
+    ctx.fillText(ok ? "D-Pad / Стик + A / X / RT" : "Подключите по Bluetooth / USB", 72, y + 46);
+  }
+
+  // Player Status Cards (Tier, Mega Armor, Ship)
+  let sy = 355;
+  for (const p of players) {
+    ctx.fillStyle = "#182032";
+    ctx.strokeStyle = p.id === 0 ? "#eab308" : "#22c55e";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(54, sy, 320, 124, 12); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = p.id === 0 ? "#fde047" : "#4ade80";
+    ctx.font = "900 21px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(`ИГРОК ${p.id + 1}   ♥ ${Math.max(0, p.lives)}`, 72, sy + 32);
+
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "700 16px sans-serif";
+    ctx.fillText(`ОРУДИЕ: TIER ${p.tier}${p.tier >= 3 || p.mega ? " (СТАЛЬ!)" : ""}`, 72, sy + 60);
+
+    if (p.mega) {
+      ctx.fillStyle = "#fb7185";
+      ctx.fillText(`🍄 MEGA БРОНЯ: ${"★".repeat(p.megaArmor)}`, 72, sy + 86);
+    } else {
+      ctx.fillStyle = "#64748b";
+      ctx.fillText(`🍄 MEGA РЕЖИМ: НЕТ`, 72, sy + 86);
+    }
+    ctx.fillStyle = p.ship ? "#38bdf8" : "#64748b";
+    ctx.fillText(`⛵ КОРАБЛЬ: ${p.ship ? "АКТИВЕН" : "НЕТ"}`, 72, sy + 110);
+    sy += 140;
+  }
+
+  // Controls Legend at bottom of Left Panel
+  ctx.fillStyle = "#0f172a";
+  ctx.beginPath(); ctx.roundRect(54, 650, 320, 336, 12); ctx.fill();
+  ctx.fillStyle = "#f59e0b";
+  ctx.font = "800 17px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("УПРАВЛЕНИЕ XBOX / ТВ", 72, 682);
+
+  const lines = [
+    ["D-Pad / Стик", "Движение танка"],
+    ["A / X / RT", "Огонь (безопасно!)"],
+    ["MENU (Start)", "Пауза / Выбор"],
+    ["LB", "CRT-фильтр ТВ"],
+    ["VIEW", "Полный экран"],
+    ["WASD + Space", "Клавиатура P1"],
+    ["Стрелки + Enter", "Клавиатура P2"]
+  ];
+  ctx.font = "600 14px sans-serif";
+  lines.forEach(([k, v], idx) => {
+    const ly = 716 + idx * 36;
+    ctx.fillStyle = "#38bdf8"; ctx.fillText(k, 72, ly);
+    ctx.fillStyle = "#cbd5e1"; ctx.fillText(v, 206, ly);
+  });
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "600 13px sans-serif";
+  ctx.fillText("Новые бонусы: 🍄 Гриб + ✈ Авианалёт", 72, 972);
+  ctx.restore();
+
+  // ---- RIGHT PANEL (x: 1404..1888) : ENEMIES, STAGE, SCORES ----
+  ctx.save();
+  ctx.fillStyle = "#111622";
+  ctx.strokeStyle = "#263248";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.roundRect(1404, 72, 484, 936, 16); ctx.fill(); ctx.stroke();
+
+  // HI-SCORE & STAGE
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "800 18px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("РЕКОРД (HI-SCORE)", 1436, 118);
+  ctx.fillStyle = "#fde047";
+  ctx.font = "900 38px monospace";
+  ctx.fillText(String(hiScore).padStart(7, "0"), 1436, 160);
+
+  // Stage Badge
+  ctx.fillStyle = "#1e293b";
+  ctx.beginPath(); ctx.roundRect(1436, 184, 420, 92, 12); ctx.fill();
+  ctx.fillStyle = "#f97316";
+  ctx.font = "900 30px sans-serif";
+  ctx.fillText(`ЭТАП ${String(currentStage).padStart(2, "0")} / 20`, 1456, 224);
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "700 17px sans-serif";
+  const stName = customMapActive ? "ПОЛЬЗОВАТЕЛЬСКАЯ КАРТА" : STAGES_DATA[(currentStage - 1) % STAGES_DATA.length].name;
+  ctx.fillText(stName, 1456, 256);
+
+  // Remaining Enemy Icons (20 icons in 5x4 grid)
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "800 18px sans-serif";
+  ctx.fillText(`ВРАГОВ ОСТАЛОСЬ: ${enemiesRemainingToSpawn + enemies.length}`, 1436, 320);
+
+  const totalLeft = enemiesRemainingToSpawn + enemies.length;
+  for (let i = 0; i < 20; i++) {
+    const col = i % 5;
+    const row = Math.floor(i / 5);
+    const ix = 1444 + col * 84;
+    const iy = 342 + row * 56;
+    if (i < totalLeft) {
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(ix + 10, iy + 8, 28, 28);
+      ctx.fillStyle = "#fca5a5";
+      ctx.fillRect(ix + 16, iy + 14, 16, 16);
+      ctx.fillRect(ix + 21, iy + 2, 6, 12);
+      ctx.fillStyle = "#7f1d1d";
+      ctx.fillRect(ix + 4, iy + 6, 6, 32);
+      ctx.fillRect(ix + 38, iy + 6, 6, 32);
+    } else {
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(ix + 10, iy + 10, 28, 24);
+    }
+  }
+
+  // Player Scores
+  let py = 602;
+  players.forEach((p, idx) => {
+    ctx.fillStyle = "#182032";
+    ctx.beginPath(); ctx.roundRect(1436, py, 420, 88, 12); ctx.fill();
+    ctx.fillStyle = idx === 0 ? "#facc15" : "#4ade80";
+    ctx.font = "800 18px sans-serif";
+    ctx.fillText(`СЧЁТ ИГРОКА ${idx + 1}`, 1456, py + 30);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 34px monospace";
+    ctx.fillText(String(p.score).padStart(7, "0"), 1456, py + 70);
+    py += 104;
+  });
+
+  // Active Global Timers (Freeze, Steel Base, Airstrike!)
+  let ty = 824;
+  if (airstrikes.length > 0) {
+    ctx.fillStyle = "rgba(56, 189, 248, 0.2)";
+    ctx.strokeStyle = "#38bdf8";
+    ctx.beginPath(); ctx.roundRect(1436, ty, 420, 44, 8); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#7dd3fc";
+    ctx.font = "900 20px sans-serif";
+    ctx.fillText("✈ АВИАНАЛЁТ В ВОЗДУХЕ!", 1456, ty + 29);
+    ty += 54;
+  }
+  if (freezeTimer > 0) {
+    ctx.fillStyle = "rgba(34, 211, 238, 0.2)";
+    ctx.beginPath(); ctx.roundRect(1436, ty, 420, 40, 8); ctx.fill();
+    ctx.fillStyle = "#67e8f9";
+    ctx.font = "800 18px sans-serif";
+    ctx.fillText(`⏱ ЗАМОРОЗКА: ${(freezeTimer / 60).toFixed(1)} сек`, 1456, ty + 26);
+    ty += 50;
+  }
+  if (shovelTimer > 0) {
+    ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.beginPath(); ctx.roundRect(1436, ty, 420, 40, 8); ctx.fill();
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "800 18px sans-serif";
+    ctx.fillText(`⛏ СТАЛЬНАЯ БАЗА: ${(shovelTimer / 60).toFixed(1)} сек`, 1456, ty + 26);
+  }
+  ctx.restore();
+}
+
+function renderGameplay() {
+  ctx.fillStyle = "#0b0e14";
+  ctx.fillRect(0, 0, W, H);
+
+  drawSidePanels();
+
+  // Battlefield Frame with Screen Shake
+  ctx.save();
+  if (screenShake > 0) {
+    ctx.translate((Math.random() - 0.5) * screenShake * 1.4, (Math.random() - 0.5) * screenShake * 1.4);
+  }
+
+  // Steel border around battlefield
+  ctx.fillStyle = "#1e293b";
+  ctx.fillRect(FIELD_X - 8, FIELD_Y - 8, FIELD_SIZE + 16, FIELD_SIZE + 16);
+  ctx.fillStyle = "#020408";
+  ctx.fillRect(FIELD_X, FIELD_Y, FIELD_SIZE, FIELD_SIZE);
+
+  // Subtle tactical grid
+  ctx.strokeStyle = "rgba(255,255,255,0.03)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 13; i++) {
+    ctx.beginPath();
+    ctx.moveTo(FIELD_X + i * TILE, FIELD_Y); ctx.lineTo(FIELD_X + i * TILE, FIELD_Y + FIELD_SIZE);
+    ctx.moveTo(FIELD_X, FIELD_Y + i * TILE); ctx.lineTo(FIELD_X + FIELD_SIZE, FIELD_Y + i * TILE);
+    ctx.stroke();
+  }
+
+  // Layer 0 terrain
+  drawSubGrid(0);
+
+  // Bomb craters on ground
+  for (const cr of craters) {
+    ctx.fillStyle = `rgba(15, 23, 42, ${Math.min(0.65, cr.life / 120)})`;
+    ctx.beginPath();
+    ctx.arc(FIELD_X + cr.x, FIELD_Y + cr.y, cr.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Enemies
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    let body = "#cbd5e1", dark = "#64748b", acc = "#f8fafc";
+    if (e.type === 1) { body = "#38bdf8"; dark = "#0369a1"; acc = "#bae6fd"; }
+    else if (e.type === 2) { body = "#a855f7"; dark = "#6b21a8"; acc = "#e9d5ff"; }
+    else if (e.type === 3) {
+      // Heavy Armor shifts color with remaining HP!
+      if (e.hp >= 4) { body = "#16a34a"; dark = "#14532d"; acc = "#86efac"; }
+      else if (e.hp === 3) { body = "#eab308"; dark = "#854d0e"; acc = "#fef08a"; }
+      else if (e.hp === 2) { body = "#94a3b8"; dark = "#475569"; acc = "#e2e8f0"; }
+      else { body = "#f97316"; dark = "#9a3412"; acc = "#fed7aa"; }
+    }
+    if (e.isBonus && Math.floor(tick / 6) % 2 === 0) {
+      body = "#ef4444"; dark = "#991b1b"; acc = "#fecaca";
+    }
+    drawTank(FIELD_X + e.x, FIELD_Y + e.y, e.dir, body, dark, acc, e.type === 2 ? 2 : 0, e.treadPhase, false, false, 0, e.recoil);
+  }
+
+  // Players
+  for (const p of players) {
+    if (!p.alive) continue;
+    const isP1 = p.id === 0;
+    drawTank(
+      FIELD_X + p.x, FIELD_Y + p.y, p.dir,
+      isP1 ? "#eab308" : "#22c55e",
+      isP1 ? "#a16207" : "#15803d",
+      isP1 ? "#fef08a" : "#bbf7d0",
+      p.tier, p.treadPhase, p.mega, p.ship, p.shieldTimer, p.recoil, p.megaGrowAnim
+    );
+  }
+
+  // Bullets
+  for (const b of bullets) {
+    ctx.save();
+    ctx.fillStyle = b.mega ? "#fde047" : (b.isPlayer ? "#ffffff" : "#fb923c");
+    ctx.shadowColor = b.mega ? "#f97316" : "#fde047";
+    ctx.shadowBlur = b.mega ? 14 : 6;
+    ctx.beginPath();
+    ctx.arc(FIELD_X + b.x, FIELD_Y + b.y, b.mega ? 8.5 : 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Layer 1 Forest Canopy (DRAWN OVER TANKS & BULLETS!)
+  drawSubGrid(1);
+
+  // Power-Ups
+  for (const pu of powerups) drawPowerUp(pu);
+
+  // Airstrike Jets & Bombs (drawn above forest!)
+  drawAirstrikes();
+
+  // Explosions & Particles
+  for (const pt of particles) {
+    const a = Math.max(0, pt.life / pt.maxLife);
+    ctx.save();
+    ctx.globalAlpha = a;
+    if (pt.ring) {
+      ctx.strokeStyle = pt.color;
+      ctx.lineWidth = 4 * a;
+      ctx.beginPath();
+      ctx.arc(FIELD_X + pt.x, FIELD_Y + pt.y, pt.r + (pt.maxR - pt.r) * (1 - a), 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(FIELD_X + pt.x, FIELD_Y + pt.y, pt.r * a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Floating Popups
+  for (const pop of popups) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, pop.life / 20);
+    ctx.font = "900 22px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#000000";
+    ctx.fillText(pop.text, FIELD_X + pop.x + 2, FIELD_Y + pop.y + 2);
+    ctx.fillStyle = pop.color;
+    ctx.fillText(pop.text, FIELD_X + pop.x, FIELD_Y + pop.y);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function renderTitle() {
+  ctx.fillStyle = "#080b12";
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle tactical grid background
+  ctx.strokeStyle = "rgba(245, 158, 11, 0.06)";
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  // Top Bar: Hi-Score + Xbox Badges
+  ctx.fillStyle = "#fde047";
+  ctx.font = "900 28px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(`HI-SCORE  ${String(hiScore).padStart(7, "0")}`, W / 2, 76);
+
+  // Giant Arcade Logo
+  ctx.save();
+  ctx.shadowColor = "rgba(234, 88, 12, 0.65)";
+  ctx.shadowBlur = 34;
+  ctx.fillStyle = "#f97316";
+  ctx.font = "900 132px sans-serif";
+  ctx.fillText("BATTLE CITY", W / 2, 245);
+  ctx.strokeStyle = "#fde047";
+  ctx.lineWidth = 4;
+  ctx.strokeText("BATTLE CITY", W / 2, 245);
+  ctx.restore();
+
+  ctx.fillStyle = "#38bdf8";
+  ctx.font = "800 32px sans-serif";
+  ctx.fillText("1990 SUPER TANK  •  FULL-HD  •  20 УРОВНЕЙ  •  XBOX EDITION", W / 2, 305);
+
+  // Feature Highlights Pills
+  const pills = [
+    ["🍄 НОВЫЙ БОНУС: СУПЕР-ГРИБ (MEGA TANK)", "#fb7185"],
+    ["✈ НОВЫЙ БОНУС: АВИАНАЛЁТ (3 ИСТРЕБИТЕЛЯ)", "#38bdf8"],
+    ["🎮 XBOX 1P/2P + ANDROID TV READY", "#4ade80"]
+  ];
+  pills.forEach(([txt, col], i) => {
+    const px = 210 + i * 515;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(px, 344, 480, 48, 24); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.font = "800 17px sans-serif";
+    ctx.fillText(txt, px + 240, 374);
+  });
+
+  // Main Menu Box
+  const items = [
+    "1 ИГРОК  (1 PLAYER)",
+    "2 ИГРОКА КООПЕРАТИВ  (2 PLAYERS)",
+    `ВЫБОР ЭТАПА:  ◀  ЭТАП ${String(selectedStage).padStart(2, "0")} — ${STAGES_DATA[selectedStage - 1].name}  ▶`,
+    "РЕДАКТОР КАРТ  (CONSTRUCTION)"
+  ];
+
+  items.forEach((label, idx) => {
+    const y = 485 + idx * 92;
+    const active = (idx === titleCursor);
+    ctx.fillStyle = active ? "rgba(245, 158, 11, 0.2)" : "rgba(17, 24, 39, 0.75)";
+    ctx.strokeStyle = active ? "#f59e0b" : "#334155";
+    ctx.lineWidth = active ? 4 : 2;
+    ctx.beginPath(); ctx.roundRect(470, y - 40, 980, 72, 14); ctx.fill(); ctx.stroke();
+
+    if (active) {
+      drawTank(492, y - 40, 1, "#eab308", "#a16207", "#fef08a", 2, tick * 0.15, true);
+    }
+
+    ctx.fillStyle = active ? "#fef08a" : "#e2e8f0";
+    ctx.font = "900 28px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(label, 590, y + 6);
+  });
+
+  // Bottom Gamepad Status Bar
+  ctx.textAlign = "center";
+  const gpText = (GP.connected[0] || GP.connected[1])
+    ? `🎮 XBOX ГЕЙМПАД АКТИВЕН (${GP.connected[0] ? "P1 OK" : ""}${GP.connected[1] ? " + P2 OK" : ""})  •  A / START — СТАРТ  •  D-PAD / СТИК — ВЫБОР`
+    : "ПОДКЛЮЧИТЕ ГЕЙМПАД XBOX (BLUETOOTH / USB) ИЛИ НАЖМИТЕ ENTER / ПРОБЕЛ НА КЛАВИАТУРЕ";
+  ctx.fillStyle = (GP.connected[0] || GP.connected[1]) ? "#4ade80" : "#94a3b8";
+  ctx.font = "800 21px sans-serif";
+  ctx.fillText(gpText, W / 2, 955);
+
+  ctx.fillStyle = "#64748b";
+  ctx.font = "600 17px sans-serif";
+  ctx.fillText("Огонь на Xbox: A / X / RT (кнопка B не используется, чтобы Android TV не закрывал игру)", W / 2, 1005);
+}
+
+function renderStageIntro() {
+  ctx.fillStyle = "#1e293b";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#f59e0b";
+  ctx.font = "900 76px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(`ЭТАП ${String(currentStage).padStart(2, "0")}`, W / 2, H / 2 - 20);
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "800 38px sans-serif";
+  const stName = customMapActive ? "ПОЛЬЗОВАТЕЛЬСКАЯ КАРТА" : STAGES_DATA[(currentStage - 1) % STAGES_DATA.length].name;
+  ctx.fillText(stName, W / 2, H / 2 + 52);
+}
+
+function renderPausedOverlay() {
+  renderGameplay();
+  ctx.fillStyle = "rgba(4, 7, 15, 0.78)";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = "#111827";
+  ctx.strokeStyle = "#f59e0b";
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.roundRect(W / 2 - 310, H / 2 - 210, 620, 420, 20); ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = "#fde047";
+  ctx.font = "900 54px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("ПАУЗА", W / 2, H / 2 - 120);
+
+  const opts = ["ПРОДОЛЖИТЬ БОЙ", "ПЕРЕЗАПУСТИТЬ ЭТАП", "ВЫЙТИ В ГЛАВНОЕ МЕНЮ"];
+  opts.forEach((txt, i) => {
+    const y = H / 2 - 24 + i * 78;
+    const act = i === pauseCursor;
+    ctx.fillStyle = act ? "rgba(245, 158, 11, 0.25)" : "#1e293b";
+    ctx.strokeStyle = act ? "#f59e0b" : "#334155";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(W / 2 - 240, y - 34, 480, 60, 12); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = act ? "#fef08a" : "#cbd5e1";
+    ctx.font = "800 25px sans-serif";
+    ctx.fillText(txt, W / 2, y + 6);
+  });
+}
+
+function renderTally() {
+  ctx.fillStyle = "#090d16";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#4ade80";
+  ctx.font = "900 62px sans-serif";
+  ctx.fillText(`ЭТАП ${String(currentStage).padStart(2, "0")} ПРОЙДЕН!`, W / 2, 130);
+
+  ctx.fillStyle = "#fde047";
+  ctx.font = "800 28px sans-serif";
+  ctx.fillText(`БОНУС ЗА ЭТАП: +${tallyStageBonus} ОЧКОВ`, W / 2, 188);
+
+  const names = ["БАЗОВЫЙ (100)", "БЫСТРЫЙ (200)", "УСИЛЕННЫЙ (300)", "ТЯЖЁЛЫЙ (400)"];
+  const cols = ["#cbd5e1", "#38bdf8", "#c084fc", "#4ade80"];
+
+  players.forEach((p, pi) => {
+    const bx = players.length === 1 ? W / 2 - 340 : (pi === 0 ? 190 : 1050);
+    ctx.fillStyle = "#111827";
+    ctx.strokeStyle = pi === 0 ? "#eab308" : "#22c55e";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(bx, 240, 680, 620, 18); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = pi === 0 ? "#fde047" : "#4ade80";
+    ctx.font = "900 32px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`ИГРОК ${pi + 1}`, bx + 340, 300);
+
+    let totalKills = 0;
+    for (let t = 0; t < 4; t++) {
+      const y = 375 + t * 92;
+      const k = p.kills[t];
+      totalKills += k;
+      ctx.fillStyle = cols[t];
+      ctx.font = "800 24px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(names[t], bx + 48, y);
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(`${k} × ${(t + 1) * 100} = ${k * (t + 1) * 100}`, bx + 632, y);
+    }
+
+    ctx.strokeStyle = "#334155";
+    ctx.beginPath(); ctx.moveTo(bx + 40, 725); ctx.lineTo(bx + 640, 725); ctx.stroke();
+    ctx.fillStyle = "#f59e0b";
+    ctx.font = "900 30px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(`УНИЧТОЖЕНО: ${totalKills}`, bx + 48, 780);
+    ctx.textAlign = "right";
+    ctx.fillText(`СЧЁТ: ${p.score}`, bx + 632, 780);
+  });
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "700 22px sans-serif";
+  ctx.fillText("Нажмите A / START / ENTER для следующего этапа...", W / 2, 955);
+}
+
+function renderGameOver() {
+  renderGameplay();
+  ctx.fillStyle = "rgba(8, 10, 16, 0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ef4444";
+  ctx.font = "900 116px sans-serif";
+  ctx.fillText("GAME OVER", W / 2, gameOverY);
+  if (gameOverY <= H / 2 - 40) {
+    ctx.fillStyle = "#fde047";
+    ctx.font = "800 32px sans-serif";
+    ctx.fillText("НАЖМИТЕ A / START / ENTER ДЛЯ ВОЗВРАТА В МЕНЮ", W / 2, H / 2 + 80);
+  }
+}
+
+function renderVictory() {
+  ctx.fillStyle = "#080c14";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#facc15";
+  ctx.font = "900 92px sans-serif";
+  ctx.fillText("ПОБЕДА! ВСЕ 20 ЭТАПОВ ПРОЙДЕНЫ!", W / 2, 340);
+  ctx.fillStyle = "#4ade80";
+  ctx.font = "800 42px monospace";
+  ctx.fillText(`ФИНАЛЬНЫЙ РЕКОРД: ${hiScore}`, W / 2, 460);
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "700 28px sans-serif";
+  ctx.fillText("Нажмите A / START / ENTER для возврата в главное меню", W / 2, 620);
+}
+
+function renderEditor() {
+  ctx.fillStyle = "#0b0e14";
+  ctx.fillRect(0, 0, W, H);
+
+  // Load edGrid temporarily into subGrid for preview rendering
+  loadMapRows(edGrid.map(r => r.join("")));
+  ctx.fillStyle = "#1e293b";
+  ctx.fillRect(FIELD_X - 8, FIELD_Y - 8, FIELD_SIZE + 16, FIELD_SIZE + 16);
+  ctx.fillStyle = "#020408";
+  ctx.fillRect(FIELD_X, FIELD_Y, FIELD_SIZE, FIELD_SIZE);
+  drawSubGrid(0);
+  drawSubGrid(1);
+
+  // Grid lines
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 13; i++) {
+    ctx.beginPath();
+    ctx.moveTo(FIELD_X + i * TILE, FIELD_Y); ctx.lineTo(FIELD_X + i * TILE, FIELD_Y + FIELD_SIZE);
+    ctx.moveTo(FIELD_X, FIELD_Y + i * TILE); ctx.lineTo(FIELD_X + FIELD_SIZE, FIELD_Y + i * TILE);
+    ctx.stroke();
+  }
+
+  // Blinking cursor
+  ctx.strokeStyle = (Math.floor(tick / 10) % 2 === 0) ? "#fde047" : "#ef4444";
+  ctx.lineWidth = 5;
+  ctx.strokeRect(FIELD_X + edCurC * TILE + 2, FIELD_Y + edCurR * TILE + 2, TILE - 4, TILE - 4);
+
+  // Side instructions
+  ctx.fillStyle = "#111622";
+  ctx.strokeStyle = "#f59e0b";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.roundRect(1404, 72, 484, 936, 16); ctx.fill(); ctx.stroke();
+
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#fde047";
+  ctx.font = "900 34px sans-serif";
+  ctx.fillText("КОНСТРУКТОР КАРТ", 1436, 136);
+
+  ctx.fillStyle = "#38bdf8";
+  ctx.font = "800 24px sans-serif";
+  ctx.fillText(`КИСТЬ: ${ED_BRUSH_NAMES[edBrush]}`, 1436, 210);
+
+  const help = [
+    "D-Pad / Стик / Стрелки — Курсор",
+    "Y / Q / Tab — Сменить блок",
+    "A / X / Пробел — Поставить блок",
+    "START / Enter — ИГРАТЬ НА КАРТЕ",
+    "ESC — Выход в меню",
+    "Клик мышью — тоже работает!"
+  ];
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "600 20px sans-serif";
+  help.forEach((h, i) => ctx.fillText(h, 1436, 290 + i * 52));
+}
+
+function renderCRT() {
+  if (!crtEnabled) return;
+  ctx.save();
+  ctx.fillStyle = "rgba(0, 0, 0, 0.14)";
+  for (let y = 0; y < H; y += 4) ctx.fillRect(0, y, W, 1.5);
+  const grad = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, W * 0.65);
+  grad.addColorStop(0, "rgba(0,0,0,0)");
+  grad.addColorStop(1, "rgba(0,0,0,0.42)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+}
+
+// Mouse painting in Construction Editor
+canvas.addEventListener("mousedown", e => {
+  if (gameState !== ST_EDITOR) return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  const c = Math.floor((mx - FIELD_X) / TILE);
+  const r = Math.floor((my - FIELD_Y) / TILE);
+  if (r >= 0 && r < 13 && c >= 0 && c < 13) {
+    edCurR = r; edCurC = c;
+    if (e.button === 2) {
+      edBrush = (edBrush + 1) % ED_CHARS.length;
+    } else {
+      edGrid[r][c] = ED_CHARS[edBrush];
+      protectEditorSpawns();
+      saveEditorMap();
+      SFX.hitBrick();
+    }
+  }
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+// Mouse / Air-Mouse click support on Title & Pause menus
+canvas.addEventListener("click", e => {
+  SFX.unlock();
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  if (gameState === ST_TITLE) {
+    for (let idx = 0; idx < 4; idx++) {
+      const y = 485 + idx * 92;
+      if (mx >= 470 && mx <= 1450 && my >= y - 40 && my <= y + 32) {
+        titleCursor = idx;
+        if (idx === 2) {
+          if (mx < 960) selectedStage = selectedStage <= 1 ? 20 : selectedStage - 1;
+          else selectedStage = selectedStage >= 20 ? 1 : selectedStage + 1;
+          SFX.uiMove();
+        } else {
+          SFX.uiSelect();
+          if (idx === 0) startNewGame(1, selectedStage, false);
+          else if (idx === 1) startNewGame(2, selectedStage, false);
+          else if (idx === 3) gameState = ST_EDITOR;
+        }
+        return;
+      }
+    }
+  } else if (gameState === ST_PAUSED) {
+    for (let i = 0; i < 3; i++) {
+      const y = H / 2 - 24 + i * 78;
+      if (mx >= W / 2 - 240 && mx <= W / 2 + 240 && my >= y - 34 && my <= y + 26) {
+        SFX.uiSelect();
+        if (i === 0) gameState = ST_PLAYING;
+        else if (i === 1) startStageFlow();
+        else gameState = ST_TITLE;
+        return;
+      }
+    }
+  }
+});
+
+
+// =========================================================================
+// 13. MAIN 60 FPS FIXED-TIMESTEP LOOP
+// =========================================================================
+function loop() {
+  tick++;
+  GP.poll();
+
+  // Global shortcuts (CRT toggle on LB / KeyC, Fullscreen on View / KeyF)
+  if (justPressedKeys.has("KeyC") || GP.state[0].lbTap || GP.state[1].lbTap) {
+    crtEnabled = !crtEnabled;
+    SFX.uiMove();
+  }
+  if (justPressedKeys.has("KeyF") || GP.state[0].viewTap || GP.state[1].viewTap) {
+    toggleFullscreen();
+  }
+
+  switch (gameState) {
+    case ST_TITLE:
+      updateTitle();
+      renderTitle();
+      break;
+    case ST_STAGE_INTRO:
+      stageIntroTimer--;
+      renderStageIntro();
+      if (stageIntroTimer <= 0) gameState = ST_PLAYING;
+      break;
+    case ST_PLAYING:
+      updatePlaying();
+      renderGameplay();
+      break;
+    case ST_PAUSED:
+      updatePaused();
+      renderPausedOverlay();
+      break;
+    case ST_TALLY:
+      updateTally();
+      renderTally();
+      break;
+    case ST_GAMEOVER:
+      updateGameOver();
+      renderGameOver();
+      break;
+    case ST_VICTORY:
+      renderVictory();
+      if (justPressedKeys.has("Enter") || justPressedKeys.has("Space") || GP.state[0].confirmTap || GP.state[1].confirmTap) {
+        gameState = ST_TITLE;
+      }
+      break;
+    case ST_EDITOR:
+      updateEditor();
+      renderEditor();
+      break;
+  }
+
+  renderCRT();
+  justPressedKeys.clear();
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
